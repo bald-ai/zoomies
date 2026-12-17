@@ -1,5 +1,11 @@
 # Zoomies
 
+**Why I’m building this**
+
+I built Zoomies for the few seconds between spotting a bug and forgetting what I wanted to say about it. I can grab a screenshot, put the thought right on it and paste both into a chat without breaking my train of thought.
+
+This is a work in progress, part of a set of ADHD-friendly tools I’m building from my own experience.
+
 _Take and copy paste screen in 2 seconds. Rename? 3 seconds. Rename + annotate with prompt for agent? 5 seconds. Quick edit? 7? maybe 10..._
 
 > **Requires macOS 14 (Sonoma) or later.** If you have an older macOS version, it is probably best to use this as a product spec and build your own. I had enough headaches with older OS versions already.
