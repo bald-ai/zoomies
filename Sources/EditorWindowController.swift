@@ -23,7 +23,7 @@ final class EditorWindow: NSWindow {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if keyEquivalentInterceptor?(event) == true { return true }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
         let chars = event.charactersIgnoringModifiers?.lowercased()
 
         if chars == "z", let canvas = firstResponder as? EditorCanvasView {
@@ -56,6 +56,10 @@ final class EditorWindowController: NSWindowController {
     ///   - image: The final composited image, or `nil` for delete-only.
     ///   - action: The requested final action.
     var onComplete: ((NSImage?, ScreenshotFinalAction, EditorCanvasState?) -> Void)?
+    /// Lightweight completion callback delivering the in-memory `EditorDraft` so
+    /// the workflow can perform PNG encoding and disk persistence off the main
+    /// thread. When set, takes precedence over `onComplete` for UI-driven finish.
+    var onCompleteDraft: ((EditorDraft?, ScreenshotFinalAction) -> Void)?
     var onBackToNote: (() -> Void)?
     /// Double-clicking a marker edits that marker's line in the note: the host
     /// supplies its existing text and remaining character room, then applies the edit.
@@ -67,10 +71,13 @@ final class EditorWindowController: NSWindowController {
     /// The setting gates both callbacks; nil proceeds without a prompt.
     var onConfirmDelete: (() -> Bool)?
     var onConfirmClose: (() -> Bool)?
+    /// Test/debug hook fired whenever `chromeInkView` is invalidated (`nil` = full redraw).
+    var onChromeInkInvalidation: ((NSRect?) -> Void)?
 
     private let canvasView: EditorCanvasView
     private let scrollView = EditorScrollView()
     private let chromeInkView = EditorChromeInkView()
+    private var chromeInkHasContent = false
     private var scrollBoundsObserver: NSObjectProtocol?
     private let clipboardService: ClipboardService
     private let settingsStore: SettingsStore
@@ -188,6 +195,7 @@ final class EditorWindowController: NSWindowController {
          targetScreen: NSScreen? = nil,
          escapeKeyDeletesFile: Bool = true,
          initialState: EditorCanvasState? = nil,
+         initialDraft: EditorDraft? = nil,
          clipboardService: ClipboardService = ClipboardService()) {
         let escapeFinal: ScreenshotFinalAction = escapeKeyDeletesFile ? .deleteOnly : .closeOnly
         // The canvas validates and restores editable state through EditorDrawing,
@@ -195,7 +203,8 @@ final class EditorWindowController: NSWindowController {
         self.canvasView = EditorCanvasView(
             image: image,
             escapeFinalAction: escapeFinal,
-            initialState: initialState
+            initialState: initialState,
+            initialDraft: initialDraft
         )
         self.clipboardService = clipboardService
         self.settingsStore = settingsStore
@@ -278,7 +287,7 @@ final class EditorWindowController: NSWindowController {
         guard isKeyWindow, markerNotePopover == nil else { return event }
         shortcutOverlay?.handle(event)
         guard event.type == .keyDown, !isEditingText else { return event }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
         guard event.charactersIgnoringModifiers?.lowercased() == "z" else { return event }
         if flags == [.command] {
             canvasView.undo()
@@ -304,6 +313,10 @@ final class EditorWindowController: NSWindowController {
 
     func currentEditableState() -> EditorCanvasState? {
         canvasView.editableState()
+    }
+
+    func currentDraft() -> EditorDraft {
+        canvasView.currentDraft()
     }
 
     func dismissWithoutCompletion() {
@@ -400,14 +413,14 @@ final class EditorWindowController: NSWindowController {
             noteView.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
         }
 
-        canvasView.onDisplayInvalidated = { [weak self] in
-            self?.chromeInkView.needsDisplay = true
+        canvasView.onDisplayInvalidated = { [weak self] invalidCanvasRect in
+            self?.invalidateChromeInk(forCanvasRect: invalidCanvasRect)
         }
         scrollView.contentView.postsBoundsChangedNotifications = true
         scrollBoundsObserver = NotificationCenter.default.addObserver(
             forName: NSView.boundsDidChangeNotification, object: scrollView.contentView, queue: .main
         ) { [weak self] _ in
-            self?.chromeInkView.needsDisplay = true
+            self?.invalidateChromeInkForScrollChange()
         }
 
         canvasView.onKeyCommand = { [weak self] command in
@@ -816,7 +829,12 @@ final class EditorWindowController: NSWindowController {
     }
 
     @objc private func clearPressed() {
+        clearAnnotations()
+    }
+
+    private func clearAnnotations() {
         canvasView.clearAll()
+        updateScrollLockAndRecentering()
     }
 
     @objc private func zoomInPressed() {
@@ -852,7 +870,7 @@ final class EditorWindowController: NSWindowController {
         case .redo:
             canvasView.redo()
         case .clear:
-            canvasView.clearAll()
+            clearAnnotations()
         case .copyToClipboard:
             copySelectionOrEditedImageToClipboard()
         case .cutSelectionToClipboard:
@@ -901,7 +919,7 @@ final class EditorWindowController: NSWindowController {
         let imageSize = canvasView.baseImage.size
         guard imageSize.width > 0, imageSize.height > 0 else { return }
 
-        let scaleFactor = max(window.backingScaleFactor, 1.0)
+        let scaleFactor = max(targetScreen?.backingScaleFactor ?? window.backingScaleFactor, 1.0)
         let pixelSize = imagePixelSize(canvasView.baseImage)
         let pointW = pixelSize.width / scaleFactor
         let pointH = pixelSize.height / scaleFactor
@@ -944,6 +962,7 @@ final class EditorWindowController: NSWindowController {
         baseScale = layout.fitScale * pointToCanvasScale
 
         window.setContentSize(layout.contentSize)
+        window.contentView?.layoutSubtreeIfNeeded()
 
         defaultUserZoomFactor = layout.defaultUserZoomFactor
         userZoomFactor = defaultUserZoomFactor
@@ -1048,6 +1067,43 @@ final class EditorWindowController: NSWindowController {
         _ = canvasView.pasteCopiedSelection()
     }
 
+    private var visibleCanvasRect: NSRect {
+        scrollView.documentVisibleRect.standardized
+    }
+
+    private func invalidateChromeInk(forCanvasRect canvasRect: NSRect?) {
+        let visibleRect = visibleCanvasRect
+        if let canvasRect {
+            // The viewport excludes scrollView.bounds, so an invalidation
+            // strictly inside it can never alter pixels in chromeInkView.
+            guard !visibleRect.contains(canvasRect) else { return }
+            let chromeRect = chromeInkView.convert(canvasRect, from: canvasView)
+                .standardized
+                .insetBy(dx: -2, dy: -2)
+                .intersection(chromeInkView.bounds)
+            if !chromeRect.isNull, !chromeRect.isEmpty {
+                chromeInkView.setNeedsDisplay(chromeRect)
+                onChromeInkInvalidation?(chromeRect)
+            }
+            chromeInkHasContent = canvasView.hasInkOutside(visibleRect)
+            return
+        }
+
+        let hasOverflow = canvasView.hasInkOutside(visibleRect)
+        guard hasOverflow || chromeInkHasContent else { return }
+        chromeInkHasContent = hasOverflow
+        chromeInkView.needsDisplay = true
+        onChromeInkInvalidation?(nil)
+    }
+
+    private func invalidateChromeInkForScrollChange() {
+        let hasOverflow = canvasView.hasInkOutside(visibleCanvasRect)
+        guard hasOverflow || chromeInkHasContent else { return }
+        chromeInkHasContent = hasOverflow
+        chromeInkView.needsDisplay = true
+        onChromeInkInvalidation?(nil)
+    }
+
     // MARK: - Finishing
 
     private func finish(with action: ScreenshotFinalAction) {
@@ -1055,6 +1111,16 @@ final class EditorWindowController: NSWindowController {
         // completion is sent, so the workflow stays alive and the window
         // never closes.
         guard confirmCancellation(for: action) else { return }
+        if let onCompleteDraft {
+            // Always capture the lightweight in-memory draft (no compositing or
+            // PNG encoding) so failed delete/close/backup-restore can reopen the
+            // editor with all unsaved annotations intact.
+            let draft = canvasView.currentDraft()
+            didSendCompletion = true
+            onCompleteDraft(draft, action)
+            close()
+            return
+        }
         guard let completion = onComplete else {
             close()
             return
@@ -1092,6 +1158,14 @@ extension EditorWindowController: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         removeKeyDownMonitor()
         guard !didSendCompletion else { return }
+        if let onCompleteDraft {
+            // Preserve the lightweight in-memory draft so a failed delete or
+            // backup restore reopens the editor without losing annotations.
+            let draft = canvasView.currentDraft()
+            didSendCompletion = true
+            onCompleteDraft(draft, escapeFinalAction)
+            return
+        }
         guard let completion = onComplete else { return }
         didSendCompletion = true
         completion(nil, escapeFinalAction, nil)
@@ -1127,7 +1201,7 @@ final class MarkerNoteField: NSTextField {
 
     func handleEditingShortcut(_ event: NSEvent) -> Bool {
         guard let editor = currentEditor() as? NSTextView else { return false }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
         let chars = event.charactersIgnoringModifiers?.lowercased()
         if chars == "z" {
             if flags == [.command] { editor.undoManager?.undo(); return true }

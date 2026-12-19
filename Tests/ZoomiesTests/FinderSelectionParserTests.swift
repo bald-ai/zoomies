@@ -191,6 +191,76 @@ final class FinderSelectionParserTests: XCTestCase {
         XCTAssertEqual(delivered?.domain, "FinderSelectionService")
         XCTAssertEqual(delivered?.code, -2)
     }
+
+    func testRequestReopenResolvesMetadataOffMainAndDeliversOnMain() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let file = root.appendingPathComponent("annotated.png")
+        let base = try TestSupport.solidImagePNGData(width: 40, height: 20, color: .systemBlue)
+        let state = EditorCanvasState(baseImagePNG: base, items: [
+            .rect(rect: .init(NSRect(x: 2, y: 3, width: 10, height: 8)), color: .init(.systemRed), lineWidth: 4)
+        ])
+        try XCTUnwrap(PNGMetadata.embed(intoPNG: base, editorState: state, prompt: "bg prompt")).write(to: file)
+
+        let coordinator = FinderSelectionLookupCoordinator()
+        var resolvedOnBackground = false
+        let done = expectation(description: "reopen delivered on main")
+        var delivered: FinderReopenLogic.Resolved?
+
+        coordinator.requestReopen(
+            runSelection: {
+                XCTAssertFalse(Thread.isMainThread)
+                return .single(url: file)
+            },
+            resolve: { result in
+                resolvedOnBackground = !Thread.isMainThread
+                return FinderReopenLogic.resolveWithMetadata(result)
+            },
+            completion: { resolved in
+                XCTAssertTrue(Thread.isMainThread)
+                delivered = resolved
+                done.fulfill()
+            }
+        )
+
+        wait(for: [done], timeout: 3.0)
+        XCTAssertTrue(resolvedOnBackground)
+        XCTAssertEqual(delivered?.decision, .open(file))
+        XCTAssertEqual(delivered?.workflowMetadata?.prompt, "bg prompt")
+        XCTAssertEqual(delivered?.workflowMetadata?.editorState?.items, state.items)
+        XCTAssertFalse(coordinator.isLookupInProgress)
+    }
+
+    func testSlowPostSelectionFileInspectionDoesNotTriggerFinderTimeout() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let file = root.appendingPathComponent("slow-volume.png")
+        try TestSupport.solidImagePNGData(width: 40, height: 20).write(to: file)
+
+        // Real timer shorter than post-selection file inspection time: Finder answers
+        // immediately, so the AppleScript deadline must be cancelled before resolve() runs.
+        let coordinator = FinderSelectionLookupCoordinator(timeout: 0.05)
+        let done = expectation(description: "slow inspection delivers open decision without timeout")
+        var delivered: [FinderReopenLogic.Resolved] = []
+
+        coordinator.requestReopen(
+            runSelection: { .single(url: file) },
+            resolve: { result in
+                Thread.sleep(forTimeInterval: 0.15)
+                return FinderReopenLogic.resolveWithMetadata(result)
+            },
+            completion: { resolved in
+                delivered.append(resolved)
+                done.fulfill()
+            }
+        )
+
+        wait(for: [done], timeout: 3.0)
+        XCTAssertEqual(delivered.count, 1)
+        XCTAssertEqual(delivered.first?.decision, .open(file),
+                       "Slow file inspection after Finder answered must not report a Finder timeout")
+        XCTAssertFalse(coordinator.isLookupInProgress)
+    }
 }
 
 private extension Result where Success == FinderSelectionService.Selection, Failure == Error {

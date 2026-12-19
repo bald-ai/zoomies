@@ -73,6 +73,36 @@ final class BackupService {
         return String(format: "%016llx", hash)
     }
 
+    /// Restores the backup for `originalURL` if one exists.
+    ///
+    /// - Parameters:
+    ///   - originalURL: The original file URL the backup was created from.
+    ///   - replacingVersion: The workflow's edited version, if saved in place.
+    ///     If it is absent or the file has changed, restore to an unused path.
+    /// - Returns: The URL where the backup was restored, or `nil` if no backup
+    ///   file exists.
+    func restoreBackup(forOriginalURL originalURL: URL,
+                       replacingVersion: WorkflowFileVersion?) throws -> URL? {
+        let backupURL = backupURL(forOriginalURL: originalURL)
+        guard fileManager.fileExists(atPath: backupURL.path) else {
+            return nil
+        }
+
+        let data = try Data(contentsOf: backupURL)
+        if replacingVersion?.matches(originalURL) == true {
+            try data.write(to: originalURL, options: .atomic)
+            return originalURL
+        }
+
+        return try UniqueFileURLLogic.writeUniqueFile(
+            data,
+            proposedName: originalURL.lastPathComponent,
+            preferredURL: originalURL,
+            in: originalURL.deletingLastPathComponent(),
+            fileManager: fileManager
+        )
+    }
+
     /// Removes the backup associated with the given original screenshot, if it
     /// exists. Called when the user deletes a screenshot (with or without
     /// copy+delete).

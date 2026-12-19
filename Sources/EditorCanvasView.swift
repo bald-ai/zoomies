@@ -66,21 +66,36 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
     var suspendsKeyEquivalents = false
     /// Test/debug hook fired with each partial (gesture-only) invalidation rect.
     var onPartialInvalidation: ((NSRect) -> Void)?
-    /// Fires whenever the canvas asks to repaint, so the chrome ink layer
-    /// can mirror annotations drawn outside the viewport.
-    var onDisplayInvalidated: (() -> Void)?
+    /// Fires whenever the canvas asks to repaint, with the invalidated canvas
+    /// rect (or `nil` for a full redraw), so the chrome ink layer can mirror
+    /// annotations drawn outside the viewport without redundant full repaints.
+    var onDisplayInvalidated: ((NSRect?) -> Void)?
     private let escapeFinalAction: ScreenshotFinalAction
+
+    /// Minimum distance in canvas points between consecutive accepted freehand
+    /// pen samples during a drag to filter high-frequency pointer noise.
+    static let penPointMinDistance: CGFloat = 1.5
+
+    private struct ItemRenderCache {
+        var rawBounds: NSRect?
+        var penPath: NSBezierPath?
+    }
 
     // MARK: - Internal model
 
     private var items: [EditorDrawing.Item] = [] {
         didSet {
+            if !suppressItemCacheReset {
+                itemRenderCache = Array(repeating: nil, count: items.count)
+            }
             let numbers = Self.markerNumbers(in: items)
             guard numbers != lastReportedMarkerNumbers else { return }
             lastReportedMarkerNumbers = numbers
             onMarkerNumbersChanged?(numbers)
         }
     }
+    private var itemRenderCache: [ItemRenderCache?] = []
+    private var suppressItemCacheReset = false
     private var lastReportedMarkerNumbers: Set<Int> = []
     /// Fired when markers are added or removed (delete, clear, undo/redo).
     var onMarkerNumbersChanged: ((Set<Int>) -> Void)?
@@ -104,6 +119,8 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
 
     // In-progress drawing state
     private var currentPoints: [NSPoint] = [] // for pen
+    private var livePenBasePath: NSBezierPath?
+    private var livePenRawBounds: NSRect?
     private var dragStartPoint: NSPoint?
     private var dragCurrentPoint: NSPoint?
     /// Shift state from the latest mouse/modifier event. Preview and commit both
@@ -144,6 +161,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
     private var imageDragOffset: NSPoint = .zero
     private var didPushUndoForImageDrag = false
     private var copiedSelectionImage: NSImage?
+    private var copiedSelectionPNGCache: EditorDrawing.CachedPNG?
     private var copiedSelectionRect: NSRect?
     private var pasteCascadeCount = 0
     private var lastMousePoint: NSPoint?
@@ -151,32 +169,50 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
 
     // MARK: - Init
 
-    init(image: NSImage, escapeFinalAction: ScreenshotFinalAction = .deleteOnly, initialState: EditorCanvasState? = nil) {
+    init(image: NSImage,
+         escapeFinalAction: ScreenshotFinalAction = .deleteOnly,
+         initialState: EditorCanvasState? = nil,
+         initialDraft: EditorDraft? = nil) {
         self.escapeFinalAction = escapeFinalAction
         let baseOrigin = NSPoint(x: EditorDrawing.canvasEdgeInset, y: EditorDrawing.canvasEdgeInset)
-        self.baseImageOrigin = baseOrigin
-        // A pending composite already contains the current annotations. When
-        // editable state is available, restore its clean base image instead and
-        // redraw the annotations exactly once.
-        let restored = initialState.flatMap { state -> EditorDrawing? in
-            guard state.isSafeToRestore() else { return nil }
-            return EditorDrawing(restoring: state,
-                                 baseImageOrigin: baseOrigin,
-                                 fallbackBaseImage: image)
-        }
-        self.baseImage = restored?.baseImage ?? image
-        self.items = restored?.items ?? []
-        self.lastReportedMarkerNumbers = Self.markerNumbers(in: self.items)
-        // Reuse the state's bytes only when they actually became the base
-        // image; restoring falls back to `image` if they fail to decode.
-        if let restored, restored.baseImage !== image {
-            self.baseImagePNGCache = initialState?.baseImagePNG
+        if let draft = initialDraft {
+            self.baseImage = draft.drawing.baseImage
+            self.baseImageOrigin = baseOrigin
+            let dx = baseOrigin.x - draft.drawing.baseImageOrigin.x
+            let dy = baseOrigin.y - draft.drawing.baseImageOrigin.y
+            let shifted = (dx != 0 || dy != 0)
+                ? EditorImageRenderer.shiftedItems(draft.drawing.items, byX: dx, byY: dy)
+                : draft.drawing.items
+            self.items = shifted
+            self.itemRenderCache = Array(repeating: nil, count: shifted.count)
+            self.lastReportedMarkerNumbers = Self.markerNumbers(in: shifted)
+            self.baseImagePNGCache = draft.baseImagePNGCache
+        } else {
+            self.baseImageOrigin = baseOrigin
+            // A pending composite already contains the current annotations. When
+            // editable state is available, restore its clean base image instead and
+            // redraw the annotations exactly once.
+            let restored = initialState.flatMap { state -> EditorDrawing? in
+                guard state.isSafeToRestore() else { return nil }
+                return EditorDrawing(restoring: state,
+                                     baseImageOrigin: baseOrigin,
+                                     fallbackBaseImage: image)
+            }
+            self.baseImage = restored?.baseImage ?? image
+            self.items = restored?.items ?? []
+            self.itemRenderCache = Array(repeating: nil, count: self.items.count)
+            self.lastReportedMarkerNumbers = Self.markerNumbers(in: self.items)
+            // Reuse the state's bytes only when they actually became the base
+            // image; restoring falls back to `image` if they fail to decode.
+            if let restored, restored.baseImage !== image {
+                self.baseImagePNGCache = initialState?.baseImagePNG
+            }
         }
         let frameSize = NSSize(width: baseImage.size.width + EditorDrawing.canvasEdgeInset * 2,
                                height: baseImage.size.height + EditorDrawing.canvasEdgeInset * 2)
         let frame = NSRect(origin: .zero, size: frameSize)
         super.init(frame: frame)
-        if restored != nil {
+        if !self.items.isEmpty {
             updateCanvasSizeIfNeeded()
         }
     }
@@ -277,6 +313,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
     }
 
     func undo() {
+        endTextEditingIfNeeded()
         guard let previous = undoStack.popLast() else { return }
         if redoStack.count >= maxUndoLevels {
             redoStack.removeFirst()
@@ -287,6 +324,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
     }
 
     func redo() {
+        endTextEditingIfNeeded()
         guard let next = redoStack.popLast() else { return }
         if undoStack.count >= maxUndoLevels {
             undoStack.removeFirst()
@@ -298,6 +336,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
 
     private func resetTransientSelectionState() {
         updateCanvasSizeIfNeeded()
+        textInteractionActive = false
         selectedTextIndex = nil
         draggingTextIndex = nil
         didPushUndoForTextDrag = false
@@ -317,12 +356,19 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
     }
 
     func clearAll() {
+        endTextEditingIfNeeded()
         if items.isEmpty {
             _ = clearSelectionIfNeeded()
             return
         }
         pushUndoSnapshot()
         items.removeAll()
+        dragStartPoint = nil
+        dragCurrentPoint = nil
+        currentPoints.removeAll()
+        livePenBasePath = nil
+        livePenRawBounds = nil
+        textInteractionActive = false
         selectedTextIndex = nil
         draggingTextIndex = nil
         didPushUndoForTextDrag = false
@@ -337,8 +383,8 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
         draggingMarkerIndex = nil
         didPushUndoForMarkerDrag = false
         clearSelectionState()
-        endTextEditingIfNeeded()
-        baseImageOrigin = NSPoint(x: EditorDrawing.canvasEdgeInset, y: EditorDrawing.canvasEdgeInset)
+        let defaultOrigin = NSPoint(x: EditorDrawing.canvasEdgeInset, y: EditorDrawing.canvasEdgeInset)
+        shiftCanvasContent(byX: defaultOrigin.x - baseImageOrigin.x, byY: defaultOrigin.y - baseImageOrigin.y)
         setFrameSize(minimumCanvasSize)
         invalidateMarkerCursorPreview()
         needsDisplay = true
@@ -354,6 +400,13 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
     /// Snapshot of the base image and committed items for the renderer.
     private func currentDrawing() -> EditorDrawing {
         EditorDrawing(baseImage: baseImage, baseImageOrigin: baseImageOrigin, items: items)
+    }
+
+    /// Lightweight in-memory snapshot for Editor ⇄ Note switching with zero PNG
+    /// encoding or compositing.
+    func currentDraft() -> EditorDraft {
+        endTextEditingIfNeeded()
+        return EditorDraft(drawing: currentDrawing(), baseImagePNGCache: baseImagePNGCache)
     }
 
     func editableState() -> EditorCanvasState? {
@@ -393,6 +446,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
             return nil
         }
         copiedSelectionImage = image
+        copiedSelectionPNGCache = EditorDrawing.CachedPNG()
         copiedSelectionRect = rect
         pasteCascadeCount = 0
         return (image, rect)
@@ -402,7 +456,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
     func cutSelectedRegion() -> Bool {
         guard let rect = clampedSelectionRect else { return false }
         pushUndoSnapshot()
-        items.append(.erase(rect: rect))
+        appendItem(.erase(rect: rect))
         selectionRect = rect
         selectionDragStart = nil
         selectionDragCurrent = nil
@@ -428,8 +482,10 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
             let offset = CGFloat(12 * pasteCascadeCount)
             targetRect = sourceRect.offsetBy(dx: offset, dy: offset)
         }
+        let pngCache = copiedSelectionPNGCache ?? EditorDrawing.CachedPNG()
+        copiedSelectionPNGCache = pngCache
         pushUndoSnapshot()
-        items.append(.image(image: image, rect: targetRect))
+        appendItem(.image(image: image, rect: targetRect, pngCache: pngCache))
         selectedImageIndex = items.count - 1
         draggingImageIndex = nil
         didPushUndoForImageDrag = false
@@ -443,6 +499,70 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
         return true
     }
 
+    // MARK: - Item cache helpers
+
+    private func mutateItemsPreservingCache(_ body: () -> Void) {
+        suppressItemCacheReset = true
+        defer { suppressItemCacheReset = false }
+        body()
+    }
+
+    private func appendItem(_ item: EditorDrawing.Item, cached: ItemRenderCache? = nil) {
+        mutateItemsPreservingCache {
+            items.append(item)
+            itemRenderCache.append(cached)
+        }
+    }
+
+    private func removeItem(at index: Int) {
+        mutateItemsPreservingCache {
+            items.remove(at: index)
+            if itemRenderCache.indices.contains(index) {
+                itemRenderCache.remove(at: index)
+            }
+        }
+    }
+
+    private func replaceItem(at index: Int, with item: EditorDrawing.Item, cached: ItemRenderCache? = nil) {
+        mutateItemsPreservingCache {
+            items[index] = item
+            if itemRenderCache.indices.contains(index) {
+                itemRenderCache[index] = cached
+            }
+        }
+    }
+
+    private func renderCache(forItemAt index: Int) -> ItemRenderCache {
+        if itemRenderCache.count != items.count {
+            itemRenderCache = Array(repeating: nil, count: items.count)
+        }
+        if let cached = itemRenderCache[index] {
+            return cached
+        }
+        let item = items[index]
+        let rawBounds = EditorImageRenderer.bounds(for: item)
+        let penPath: NSBezierPath?
+        if case let .pen(points, _, lineWidth) = item {
+            penPath = EditorImageRenderer.penBezierPath(for: points, lineWidth: lineWidth)
+        } else {
+            penPath = nil
+        }
+        let entry = ItemRenderCache(rawBounds: rawBounds, penPath: penPath)
+        itemRenderCache[index] = entry
+        return entry
+    }
+
+    private func drawCommittedItem(at index: Int) {
+        let item = items[index]
+        if case let .pen(_, color, _) = item {
+            if let path = renderCache(forItemAt: index).penPath {
+                EditorImageRenderer.drawPen(path: path, color: color, isPreview: false)
+            }
+            return
+        }
+        EditorImageRenderer.draw(item: item)
+    }
+
     // MARK: - Drawing
 
     override func draw(_ dirtyRect: NSRect) {
@@ -452,14 +572,17 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
         // outlines, shadow, antialiasing) so partial redraws never skip a
         // decoration that reaches into the dirty rect.
         if baseImagePaintedBounds.intersects(dirtyRect) {
-            drawBaseImageEdgeSeparation(in: baseImageBounds)
+            let interior = baseImageBounds.insetBy(dx: 1, dy: 1)
+            if interior.isEmpty || !interior.contains(dirtyRect) {
+                drawBaseImageEdgeSeparation(in: baseImageBounds)
+            }
             baseImage.draw(in: baseImageBounds, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
         }
 
-        for item in items {
-            guard let bounds = paintedBounds(for: item) else { continue }
+        for index in items.indices {
+            guard let bounds = paintedBounds(forItemAt: index) else { continue }
             if bounds.intersects(dirtyRect) {
-                EditorImageRenderer.draw(item: item)
+                drawCommittedItem(at: index)
             }
         }
 
@@ -467,28 +590,97 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
         drawGesturePreview()
     }
 
+    private var isHandlingFullDisplayInvalidation = false
+
     override var needsDisplay: Bool {
         get { super.needsDisplay }
         set {
+            isHandlingFullDisplayInvalidation = true
             super.needsDisplay = newValue
-            if newValue { onDisplayInvalidated?() }
+            isHandlingFullDisplayInvalidation = false
+            if newValue { onDisplayInvalidated?(nil) }
         }
     }
 
     override func setNeedsDisplay(_ invalidRect: NSRect) {
         super.setNeedsDisplay(invalidRect)
-        onDisplayInvalidated?()
+        guard !isHandlingFullDisplayInvalidation else { return }
+        if invalidRect.contains(bounds) {
+            onDisplayInvalidated?(nil)
+        } else {
+            onDisplayInvalidated?(invalidRect)
+        }
     }
 
     /// Annotations, selection outlines, and the in-progress gesture in canvas
     /// coordinates, without the base image. The chrome ink layer draws these
     /// where they extend past the scroll view.
-    func drawAnnotationsForChromeInk() {
-        for item in items {
-            EditorImageRenderer.draw(item: item)
+    func drawAnnotationsForChromeInk(in dirtyRect: NSRect = .infinite) {
+        for index in items.indices {
+            guard let bounds = paintedBounds(forItemAt: index) else { continue }
+            if bounds.intersects(dirtyRect) {
+                drawCommittedItem(at: index)
+            }
         }
-        drawSelectionOverlays(in: .infinite)
+        drawSelectionOverlays(in: dirtyRect)
         drawGesturePreview()
+    }
+
+    /// Returns true if any committed annotation, selection overlay, or active
+    /// gesture paints outside `rect` (in canvas coordinates).
+    func hasInkOutside(_ rect: NSRect) -> Bool {
+        for index in items.indices {
+            if let bounds = paintedBounds(forItemAt: index), !rect.contains(bounds) {
+                return true
+            }
+        }
+        if let selectionRect, !rect.contains(selectionOutlinePaintedRect(selectionRect)) {
+            return true
+        }
+        if let selectedImageIndex,
+           items.indices.contains(selectedImageIndex),
+           case let .image(_, imageRect, _) = items[selectedImageIndex],
+           !rect.contains(itemSelectionOutlinePaintedRect(imageRect)) {
+            return true
+        }
+        if let selectedItemIndex,
+           items.indices.contains(selectedItemIndex),
+           let base = itemSelectionOutlineBase(forItemAt: selectedItemIndex),
+           !rect.contains(itemSelectionOutlinePaintedRect(base)) {
+            return true
+        }
+        if textEditor == nil {
+            if let index = selectedTextIndex,
+               items.indices.contains(index),
+               case let .text(textItem) = items[index],
+               !rect.contains(outlinePaintedRect(textSelectionOutlineRect(for: textItem), lineWidth: 1)) {
+                return true
+            }
+            if let index = selectedMarkerIndex,
+               items.indices.contains(index),
+               case let .marker(markerItem) = items[index],
+               !rect.contains(outlinePaintedRect(markerSelectionOutlineRect(for: markerItem), lineWidth: 1)) {
+                return true
+            }
+        }
+        if let gestureBounds = fullActiveGesturePaintedBounds(), !rect.contains(gestureBounds) {
+            return true
+        }
+        return false
+    }
+
+    private func fullActiveGesturePaintedBounds() -> NSRect? {
+        if let start = selectionDragStart, let current = selectionDragCurrent {
+            return selectionOutlinePaintedRect(normalizedRect(from: start, to: current))
+        }
+        if currentTool == .pen, let raw = livePenRawBounds {
+            let halfWidth = annotationStrokeWidth / 2
+            return deviceAligned(raw.insetBy(dx: -halfWidth, dy: -halfWidth))
+        }
+        if let start = dragStartPoint, let current = dragCurrentPoint {
+            return shapeGestureBounds(from: start, to: current).map(deviceAligned)
+        }
+        return nil
     }
 
     /// The screenshot plus any open text box. Panning and fitting follow this,
@@ -510,7 +702,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
 
     private func drawSelectedImageOutline(in dirtyRect: NSRect) {
         if let selectedImageIndex,
-           case let .image(_, rect) = items[selectedImageIndex],
+           case let .image(_, rect, _) = items[selectedImageIndex],
            itemSelectionOutlinePaintedRect(rect).intersects(dirtyRect) {
             drawImageSelectionOutline(rect)
         }
@@ -520,7 +712,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
     private func drawSelectedItemOutline(in dirtyRect: NSRect) {
         if let selectedItemIndex,
            selectedItemIndex < items.count,
-           let rect = itemSelectionOutlineBase(for: items[selectedItemIndex]),
+           let rect = itemSelectionOutlineBase(forItemAt: selectedItemIndex),
            itemSelectionOutlinePaintedRect(rect).intersects(dirtyRect) {
             drawItemSelectionOutline(rect)
         }
@@ -559,6 +751,21 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
             let rect = normalizedRect(from: start, to: current)
             drawSelectionOutline(rect)
         } else if currentTool == .pen && !currentPoints.isEmpty {
+            drawLivePenPreview()
+        }
+    }
+
+    private func drawLivePenPreview() {
+        let count = currentPoints.count
+        guard count > 1 else { return }
+        if count == 2 {
+            EditorImageRenderer.drawPen(points: currentPoints, color: currentColor, lineWidth: annotationStrokeWidth, isPreview: true)
+            return
+        }
+        if let base = livePenBasePath, let copy = base.copy() as? NSBezierPath, let last = currentPoints.last {
+            copy.line(to: last)
+            EditorImageRenderer.drawPen(path: copy, color: currentColor, isPreview: true)
+        } else {
             EditorImageRenderer.drawPen(points: currentPoints, color: currentColor, lineWidth: annotationStrokeWidth, isPreview: true)
         }
     }
@@ -567,7 +774,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
         let shiftHeld = constrainShapes
         switch currentTool {
         case .pen:
-            EditorImageRenderer.drawPen(points: currentPoints, color: currentColor, lineWidth: annotationStrokeWidth, isPreview: true)
+            drawLivePenPreview()
         case .line:
             EditorImageRenderer.drawPen(points: [start, current], color: currentColor, lineWidth: annotationStrokeWidth, isPreview: true)
         case .arrow:
@@ -648,8 +855,8 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
     }
 
     /// Rect passed to `drawItemSelectionOutline` for a selected non-image item.
-    private func itemSelectionOutlineBase(for item: EditorDrawing.Item) -> NSRect? {
-        EditorImageRenderer.bounds(for: item)?.insetBy(dx: -3, dy: -3)
+    private func itemSelectionOutlineBase(forItemAt index: Int) -> NSRect? {
+        renderCache(forItemAt: index).rawBounds?.insetBy(dx: -3, dy: -3)
     }
 
     private func textSelectionOutlineRect(for item: EditorDrawing.TextItem) -> NSRect {
@@ -703,19 +910,19 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
         return deviceAligned(baseImageBounds.insetBy(dx: -reach, dy: -reach))
     }
 
-    private func paintedBounds(for item: EditorDrawing.Item) -> NSRect? {
-        EditorImageRenderer.bounds(for: item).map(deviceAligned)
+    private func paintedBounds(forItemAt index: Int) -> NSRect? {
+        renderCache(forItemAt: index).rawBounds.map(deviceAligned)
     }
 
     /// Painted area of an item plus whichever selection outline is drawn for it.
     private func paintedBoundsIncludingSelection(ofItemAt index: Int) -> NSRect? {
         guard items.indices.contains(index) else { return nil }
         let item = items[index]
-        var rects = [paintedBounds(for: item)].compactMap { $0 }
-        if index == selectedImageIndex, case let .image(_, rect) = item {
+        var rects = [paintedBounds(forItemAt: index)].compactMap { $0 }
+        if index == selectedImageIndex, case let .image(_, rect, _) = item {
             rects.append(itemSelectionOutlinePaintedRect(rect))
         }
-        if index == selectedItemIndex, let base = itemSelectionOutlineBase(for: item) {
+        if index == selectedItemIndex, let base = itemSelectionOutlineBase(forItemAt: index) {
             rects.append(itemSelectionOutlinePaintedRect(base))
         }
         rects += textSelectionPaintedRects(for: item, at: index)
@@ -825,14 +1032,27 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
     private func shiftCanvasContent(byX dx: CGFloat, byY dy: CGFloat) {
         guard dx != 0 || dy != 0 else { return }
 
+        let shiftTransform = NSAffineTransform()
+        shiftTransform.translateX(by: dx, yBy: dy)
+
         baseImageOrigin = EditorImageRenderer.shiftedPoint(baseImageOrigin, byX: dx, byY: dy)
-        items = EditorImageRenderer.shiftedItems(items, byX: dx, byY: dy)
+        mutateItemsPreservingCache {
+            items = EditorImageRenderer.shiftedItems(items, byX: dx, byY: dy)
+            for index in itemRenderCache.indices {
+                guard var entry = itemRenderCache[index] else { continue }
+                entry.rawBounds = entry.rawBounds.map { EditorImageRenderer.shiftedRect($0, byX: dx, byY: dy) }
+                entry.penPath?.transform(using: shiftTransform as AffineTransform)
+                itemRenderCache[index] = entry
+            }
+        }
         undoStack = undoStack.map { EditorImageRenderer.shiftedItems($0, byX: dx, byY: dy) }
         redoStack = redoStack.map { EditorImageRenderer.shiftedItems($0, byX: dx, byY: dy) }
 
         dragStartPoint = dragStartPoint.map { EditorImageRenderer.shiftedPoint($0, byX: dx, byY: dy) }
         dragCurrentPoint = dragCurrentPoint.map { EditorImageRenderer.shiftedPoint($0, byX: dx, byY: dy) }
         currentPoints = currentPoints.map { EditorImageRenderer.shiftedPoint($0, byX: dx, byY: dy) }
+        livePenBasePath?.transform(using: shiftTransform as AffineTransform)
+        livePenRawBounds = livePenRawBounds.map { EditorImageRenderer.shiftedRect($0, byX: dx, byY: dy) }
 
         selectionDragStart = selectionDragStart.map { EditorImageRenderer.shiftedPoint($0, byX: dx, byY: dy) }
         selectionDragCurrent = selectionDragCurrent.map { EditorImageRenderer.shiftedPoint($0, byX: dx, byY: dy) }
@@ -849,7 +1069,19 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
     private func moveItem(at index: Int, byX dx: CGFloat, byY dy: CGFloat) {
         guard index < items.count, dx != 0 || dy != 0 else { return }
 
-        items[index] = EditorImageRenderer.shiftedItem(items[index], byX: dx, byY: dy)
+        var shiftedCache = itemRenderCache.indices.contains(index) ? itemRenderCache[index] : nil
+        if var entry = shiftedCache {
+            entry.rawBounds = entry.rawBounds.map { EditorImageRenderer.shiftedRect($0, byX: dx, byY: dy) }
+            if let path = entry.penPath {
+                let transform = NSAffineTransform()
+                transform.translateX(by: dx, yBy: dy)
+                path.transform(using: transform as AffineTransform)
+            }
+            shiftedCache = entry
+        }
+        replaceItem(at: index,
+                    with: EditorImageRenderer.shiftedItem(items[index], byX: dx, byY: dy),
+                    cached: shiftedCache)
     }
 
     private var clampedSelectionRect: NSRect? {
@@ -936,11 +1168,11 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
         return EditorImageRenderer.distance(from: point, to: projection)
     }
 
-    private func pushUndoSnapshot() {
+    private func pushUndoSnapshot(_ snapshot: [EditorDrawing.Item]? = nil) {
         if undoStack.count >= maxUndoLevels {
             undoStack.removeFirst()
         }
-        undoStack.append(items)
+        undoStack.append(snapshot ?? items)
         redoStack.removeAll()
     }
 
@@ -955,8 +1187,8 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
     /// Base image plus every annotation, in canvas coordinates.
     private var annotatedBounds: NSRect {
         var unionRect = baseImageBounds
-        for item in items {
-            guard let itemBounds = EditorImageRenderer.bounds(for: item) else { continue }
+        for index in items.indices {
+            guard let itemBounds = renderCache(forItemAt: index).rawBounds else { continue }
             unionRect = unionRect.union(itemBounds)
         }
         return unionRect
@@ -1004,9 +1236,12 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
         dragStartPoint = point
         dragCurrentPoint = point
         currentPoints.removeAll()
+        livePenBasePath = nil
+        livePenRawBounds = nil
 
         if currentTool == .pen {
             currentPoints.append(point)
+            livePenRawBounds = NSRect(origin: point, size: .zero)
         }
 
         needsDisplay = true
@@ -1087,11 +1322,10 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
             didPushUndoForItemDrag = false
 
             let item = EditorDrawing.TextItem(text: "", origin: point, color: currentColor, fontSize: defaultTextFontSize)
-            pushUndoSnapshot()
             items.append(.text(item))
             let index = items.count - 1
             selectedTextIndex = index
-            beginEditingText(at: index, pushUndoOnEnd: false, isNewItem: true)
+            beginEditingText(at: index, pushUndoOnEnd: true, isNewItem: true)
             updateCanvasSizeIfNeeded()
             needsDisplay = true
             return
@@ -1161,13 +1395,42 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
         return EditorImageRenderer.textBounds(for: item)
     }
 
+    private func appendLivePenPoint(_ point: NSPoint) {
+        currentPoints.append(point)
+        let ptRect = NSRect(origin: point, size: .zero)
+        livePenRawBounds = livePenRawBounds?.union(ptRect) ?? ptRect
+        let count = currentPoints.count
+        if count == 3 {
+            let path = NSBezierPath()
+            path.lineWidth = annotationStrokeWidth
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+            path.move(to: currentPoints[0])
+            for i in 1..<3 {
+                let mid = NSPoint(x: (currentPoints[i - 1].x + currentPoints[i].x) / 2,
+                                  y: (currentPoints[i - 1].y + currentPoints[i].y) / 2)
+                path.curve(to: mid, controlPoint1: currentPoints[i - 1], controlPoint2: currentPoints[i])
+            }
+            livePenBasePath = path
+        } else if count > 3, let path = livePenBasePath {
+            let prev = currentPoints[count - 2]
+            let mid = NSPoint(x: (prev.x + point.x) / 2, y: (prev.y + point.y) / 2)
+            path.curve(to: mid, controlPoint1: prev, controlPoint2: point)
+        }
+    }
+
     override func mouseDragged(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         lastMousePoint = point
         // Only the gesture's before/after footprint changes during a drag.
         // `defer` covers every early return below.
         let paintedBeforeDrag = activeGestureDirtyRect()
-        defer { invalidateGesture(from: paintedBeforeDrag) }
+        var shouldInvalidate = true
+        defer {
+            if shouldInvalidate {
+                invalidateGesture(from: paintedBeforeDrag)
+            }
+        }
         constrainShapes = event.modifierFlags.contains(.shift)
 
         if currentTool == .selection {
@@ -1188,7 +1451,16 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
         dragCurrentPoint = point
 
         if currentTool == .pen {
-            currentPoints.append(point)
+            if let last = currentPoints.last {
+                let dx = point.x - last.x
+                let dy = point.y - last.y
+                let threshold = Self.penPointMinDistance
+                if dx * dx + dy * dy < threshold * threshold {
+                    shouldInvalidate = false
+                    return
+                }
+            }
+            appendLivePenPoint(point)
         }
     }
 
@@ -1216,10 +1488,12 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
             pushUndoSnapshot()
             didPushUndoForImageDrag = true
         }
-        if case let .image(image, oldRect) = items[index] {
+        if case let .image(image, oldRect, pngCache) = items[index] {
             let newOrigin = NSPoint(x: point.x - imageDragOffset.x, y: point.y - imageDragOffset.y)
             let newRect = NSRect(origin: newOrigin, size: oldRect.size)
-            items[index] = .image(image: image, rect: newRect)
+            replaceItem(at: index,
+                        with: .image(image: image, rect: newRect, pngCache: pngCache),
+                        cached: ItemRenderCache(rawBounds: newRect, penPath: nil))
         }
     }
 
@@ -1233,7 +1507,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
                     didPushUndoForTextDrag = true
                 }
                 item.origin = newOrigin
-                items[index] = .text(item)
+                replaceItem(at: index, with: .text(item))
             }
             return
         }
@@ -1250,7 +1524,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
                     didPushUndoForMarkerDrag = true
                 }
                 item.center = newCenter
-                items[index] = .marker(item)
+                replaceItem(at: index, with: .marker(item))
             }
             return
         }
@@ -1300,15 +1574,37 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
         guard let start = dragStartPoint else { return }
         dragCurrentPoint = point
 
+        if currentTool == .pen, let last = currentPoints.last, last != point {
+            appendLivePenPoint(point)
+        }
+
         if let item = completedShape(from: start, to: point) {
             pushUndoSnapshot()
-            items.append(item)
+            let cached: ItemRenderCache?
+            if case .pen(let points, _, let lineWidth) = item {
+                let halfWidth = lineWidth / 2
+                let bounds = livePenRawBounds?.insetBy(dx: -halfWidth, dy: -halfWidth)
+                    ?? EditorImageRenderer.bounds(for: item)
+                let finalPath: NSBezierPath?
+                if currentTool == .pen, currentPoints.count >= 3, let base = livePenBasePath, let last = currentPoints.last {
+                    base.line(to: last)
+                    finalPath = base
+                } else {
+                    finalPath = EditorImageRenderer.penBezierPath(for: points, lineWidth: lineWidth)
+                }
+                cached = ItemRenderCache(rawBounds: bounds, penPath: finalPath)
+            } else {
+                cached = nil
+            }
+            appendItem(item, cached: cached)
             updateCanvasSizeIfNeeded()
         }
 
         dragStartPoint = nil
         dragCurrentPoint = nil
         currentPoints.removeAll()
+        livePenBasePath = nil
+        livePenRawBounds = nil
         needsDisplay = true
     }
 
@@ -1407,7 +1703,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
 
     private func hitTestImage(at point: NSPoint) -> (Int, NSRect)? {
         for index in items.indices.reversed() {
-            guard case let .image(_, rect) = items[index] else { continue }
+            guard case let .image(_, rect, _) = items[index] else { continue }
             if rect.insetBy(dx: -3, dy: -3).contains(point) {
                 return (index, rect)
             }
@@ -1449,7 +1745,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
             let rect = EditorImageRenderer.markerRect(for: markerItem).insetBy(dx: -4, dy: -4)
             let radius = rect.height / 2
             return NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).contains(point)
-        case .image(_, let rect), .erase(let rect):
+        case .image(_, let rect, _), .erase(let rect):
             return rect.insetBy(dx: -3, dy: -3).contains(point)
         }
     }
@@ -1607,7 +1903,11 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
             }
         } else if case var .text(item) = items[index] {
             let textChanged = item.text != updatedText
-            if shouldPushUndoOnTextEnd && textChanged {
+            if editingWasNewItem {
+                var beforeNewItem = items
+                beforeNewItem.remove(at: index)
+                pushUndoSnapshot(beforeNewItem)
+            } else if shouldPushUndoOnTextEnd && textChanged {
                 pushUndoSnapshot()
             }
             item.text = updatedText
@@ -1722,7 +2022,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
             super.keyDown(with: event)
             return
         }
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
         // Order matters: final actions (Cmd+Delete) precede deletion of an annotation.
         let handlers = [handlePaletteShortcut, handleToolShortcut, handleEditingShortcut,
                         handleEscapeShortcut, handleWorkflowShortcut, handleDeletionShortcut]
@@ -1801,7 +2101,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
             return super.performKeyEquivalent(with: event)
         }
 
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
         guard let chars = event.charactersIgnoringModifiers?.lowercased() else {
             return super.performKeyEquivalent(with: event)
         }
@@ -1959,11 +2259,12 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
         onMarkerCursorInvalidation?()
     }
 
-    /// Re-render the preview whenever the live magnification can change: zoom
+    /// Re-render the preview whenever the live magnification changes: zoom
     /// controls, auto-fit, and trackpad pinch all go through the scroll view's
-    /// magnification, which changes the clip view's bounds. Scrolling also
-    /// fires this notification; the extra invalidation is harmless.
+    /// magnification, which changes the clip view's bounds. Guarded so plain
+    /// panning and non-marker tools do not trigger cursor-rect invalidation.
     private var magnificationObserver: NSObjectProtocol?
+    private var lastObservedMagnification: CGFloat?
 
     override func viewDidMoveToSuperview() {
         super.viewDidMoveToSuperview()
@@ -1971,13 +2272,22 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
             NotificationCenter.default.removeObserver(magnificationObserver)
             self.magnificationObserver = nil
         }
-        guard let clipView = enclosingScrollView?.contentView else { return }
+        guard let clipView = enclosingScrollView?.contentView else {
+            lastObservedMagnification = nil
+            return
+        }
+        lastObservedMagnification = canvasToScreenScale
         clipView.postsBoundsChangedNotifications = true
         magnificationObserver = NotificationCenter.default.addObserver(
             forName: NSView.boundsDidChangeNotification,
             object: clipView,
             queue: nil) { [weak self] _ in
-                self?.invalidateMarkerCursorPreview()
+                guard let self else { return }
+                let currentMagnification = self.canvasToScreenScale
+                guard self.lastObservedMagnification != currentMagnification else { return }
+                self.lastObservedMagnification = currentMagnification
+                guard self.currentTool == .marker else { return }
+                self.invalidateMarkerCursorPreview()
             }
     }
 

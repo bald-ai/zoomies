@@ -24,9 +24,33 @@ enum PNGMetadata {
     static let legacyInkNoteKeyword = "Zoomies-InkNote-v1"
     static let maximumInkNoteChunkBytes = 16 * 1024 * 1024
 
+    struct ExtractedMetadata {
+        var originalPNG: Data?
+        var prompt: String?
+        var editorState: EditorCanvasState?
+        var inkNote: InkNoteDocument?
+        /// True when an `originalPNG` or `prompt` chunk was present and failed
+        /// validation or safety checks.
+        var hasInvalidOriginalOrPrompt = false
+    }
+
     private static let signature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
-    private static let iTXtType = Array("iTXt".utf8)
-    private static let zoomiesKeywords = [originalPNGKeyword, promptKeyword, editorStateKeyword, inkNoteKeyword, legacyInkNoteKeyword]
+    private static let iTXtTypeCode: UInt32 = 0x6954_5874 // "iTXt"
+    private static let iendTypeCode: UInt32 = 0x4945_4E44 // "IEND"
+    private static let ihdrTypeCode: UInt32 = 0x4948_4452 // "IHDR"
+
+    private static let originalPNGKeywordBytes = Array(originalPNGKeyword.utf8)
+    private static let promptKeywordBytes = Array(promptKeyword.utf8)
+    private static let editorStateKeywordBytes = Array(editorStateKeyword.utf8)
+    private static let inkNoteKeywordBytes = Array(inkNoteKeyword.utf8)
+    private static let legacyInkNoteKeywordBytes = Array(legacyInkNoteKeyword.utf8)
+    private static let zoomiesKeywordBytes = [
+        originalPNGKeywordBytes,
+        promptKeywordBytes,
+        editorStateKeywordBytes,
+        inkNoteKeywordBytes,
+        legacyInkNoteKeywordBytes
+    ]
 
     /// Inserts the original PNG bytes and prompt as `iTXt` chunks just before
     /// `IEND`. Returns nil if either input is not a PNG, or the input PNG is
@@ -35,38 +59,133 @@ enum PNGMetadata {
                       originalPNG: Data,
                       prompt: String,
                       editorState: EditorCanvasState? = nil) -> Data? {
-        let bytes = [UInt8](pngData)
-        guard hasPNGSignature(bytes), isPNG(originalPNG) else { return nil }
-        guard let iendStart = indexOfChunk(named: "IEND", in: bytes) else { return nil }
+        guard hasPNGSignature(pngData), isPNG(originalPNG) else { return nil }
+        guard let iendStart = indexOfChunk(type: iendTypeCode, in: pngData) else { return nil }
 
         let originalChunk = makeITXtChunk(keyword: originalPNGKeyword, text: originalPNG.base64EncodedData())
         let promptChunk = makeITXtChunk(keyword: promptKeyword, text: Data(prompt.utf8))
         let editorStateChunk = encodeEditorState(editorState).map { makeITXtChunk(keyword: editorStateKeyword, text: $0) }
 
         var result = Data()
-        result.reserveCapacity(bytes.count + originalChunk.count + promptChunk.count + (editorStateChunk?.count ?? 0))
-        result.append(stripZoomiesChunks(from: bytes[0..<iendStart]))
+        result.reserveCapacity(pngData.count + originalChunk.count + promptChunk.count + (editorStateChunk?.count ?? 0))
+        appendStrippingZoomiesChunks(from: pngData, upTo: iendStart, into: &result)
         result.append(originalChunk)
         result.append(promptChunk)
         if let editorStateChunk {
             result.append(editorStateChunk)
         }
-        result.append(contentsOf: bytes[iendStart...])
+        result.append(pngData[iendStart..<pngData.endIndex])
         return result
     }
 
-    static func embed(intoPNG pngData: Data, editorState: EditorCanvasState) -> Data? {
-        let bytes = [UInt8](pngData)
-        guard hasPNGSignature(bytes) else { return nil }
-        guard let iendStart = indexOfChunk(named: "IEND", in: bytes),
-              let editorStateText = encodeEditorState(editorState) else { return nil }
+    /// Embeds `editorState` (and an optional non-empty `prompt`) without writing
+    /// a redundant `Zoomies-OriginalPNG-v1` chunk, since `editorState` already
+    /// carries the clean `baseImagePNG` and annotations.
+    static func embed(intoPNG pngData: Data,
+                      editorState: EditorCanvasState,
+                      prompt: String? = nil) -> Data? {
+        guard let editorStateText = encodeEditorState(editorState) else { return nil }
+        return embed(intoPNG: pngData, editorStateJSON: editorStateText, prompt: prompt)
+    }
 
-        let editorStateChunk = makeITXtChunk(keyword: editorStateKeyword, text: editorStateText)
+    /// Embeds already-encoded `editorStateJSON` (and an optional non-empty
+    /// `prompt`) without writing a redundant `Zoomies-OriginalPNG-v1` chunk.
+    static func embed(intoPNG pngData: Data,
+                      editorStateJSON: Data,
+                      prompt: String? = nil) -> Data? {
+        guard hasPNGSignature(pngData) else { return nil }
+        guard let iendStart = indexOfChunk(type: iendTypeCode, in: pngData) else { return nil }
+
+        let promptChunk = prompt.flatMap { $0.isEmpty ? nil : makeITXtChunk(keyword: promptKeyword, text: Data($0.utf8)) }
+        let editorStateChunk = makeITXtChunk(keyword: editorStateKeyword, text: editorStateJSON)
         var result = Data()
-        result.reserveCapacity(bytes.count + editorStateChunk.count)
-        result.append(stripZoomiesChunks(from: bytes[0..<iendStart]))
+        result.reserveCapacity(pngData.count + (promptChunk?.count ?? 0) + editorStateChunk.count)
+        appendStrippingZoomiesChunks(from: pngData, upTo: iendStart, into: &result)
+        if let promptChunk {
+            result.append(promptChunk)
+        }
         result.append(editorStateChunk)
-        result.append(contentsOf: bytes[iendStart...])
+        result.append(pngData[iendStart..<pngData.endIndex])
+        return result
+    }
+
+    /// Returns JSON-encoded `editorState` only when it passes `isSafeToRestore`
+    /// and its serialized `Zoomies-EditorState-v1` iTXt chunk payload fits within
+    /// `limits.maxEditorStateChunkBytes` so reopening is guaranteed to accept it.
+    static func validatedEditorStateJSON(_ editorState: EditorCanvasState,
+                                         limits: ImageSafetyLimits = .runtime) -> Data? {
+        guard editorState.isSafeToRestore(limits: limits),
+              let json = encodeEditorState(editorState),
+              iTXtPayloadLength(keyword: editorStateKeyword, textBytesCount: json.count) <= limits.maxEditorStateChunkBytes else {
+            return nil
+        }
+        return json
+    }
+
+    /// True when `originalPNG` is safe and its base64 `Zoomies-OriginalPNG-v1`
+    /// iTXt chunk payload fits within `limits.maxOriginalPNGChunkBytes`.
+    static func isSafeOriginalChunk(_ originalPNG: Data,
+                                    limits: ImageSafetyLimits = .runtime) -> Bool {
+        guard originalPNG.count <= limits.maxEmbeddedImageBytes,
+              ImageSafety.isSafePNG(originalPNG, limits: limits) else {
+            return false
+        }
+        let base64Bytes = ((originalPNG.count + 2) / 3) * 4
+        return iTXtPayloadLength(keyword: originalPNGKeyword, textBytesCount: base64Bytes) <= limits.maxOriginalPNGChunkBytes
+    }
+
+    private static func iTXtPayloadLength(keyword: String, textBytesCount: Int) -> Int {
+        keyword.utf8.count + 5 + textBytesCount
+    }
+
+    /// Scans PNG chunks once and extracts every Zoomies metadata chunk present.
+    static func extractAll(fromPNG pngData: Data,
+                           limits: ImageSafetyLimits = .runtime) -> ExtractedMetadata {
+        var result = ExtractedMetadata()
+        guard hasPNGSignature(pngData) else { return result }
+
+        var cursor = pngData.startIndex + 8
+        var hasOversizedEditorState = false
+        var seenInkNote = false
+
+        while let chunk = nextChunk(in: pngData, cursor: &cursor) {
+            guard chunk.type == iTXtTypeCode else { continue }
+            if isKeyword(originalPNGKeywordBytes, in: chunk.payload) {
+                if let decoded = validatedOriginal(chunk.payload, limits: limits) {
+                    result.originalPNG = decoded
+                } else {
+                    result.hasInvalidOriginalOrPrompt = true
+                    result.originalPNG = nil
+                }
+            } else if isKeyword(promptKeywordBytes, in: chunk.payload) {
+                if chunk.payload.count <= limits.maxPromptChunkBytes,
+                   let text = parseITXt(chunk.payload),
+                   text.count <= limits.maxPromptLength {
+                    result.prompt = text
+                } else {
+                    result.hasInvalidOriginalOrPrompt = true
+                    result.prompt = nil
+                }
+            } else if isKeyword(editorStateKeywordBytes, in: chunk.payload) {
+                guard chunk.payload.count <= limits.maxEditorStateChunkBytes else {
+                    hasOversizedEditorState = true
+                    result.editorState = nil
+                    continue
+                }
+                if !hasOversizedEditorState, let payloadBytes = parseITXtPayloadBytes(chunk.payload) {
+                    result.editorState = decodeEditorState(payloadBytes, limits: limits)
+                }
+            } else if !seenInkNote, isKeyword(inkNoteKeywordBytes, in: chunk.payload) {
+                seenInkNote = true
+                if chunk.payload.count <= maximumInkNoteChunkBytes,
+                   let payloadBytes = parseITXtPayloadBytes(chunk.payload),
+                   let document = try? JSONDecoder().decode(InkNoteDocument.self, from: payloadBytes),
+                   document.isSafeToRestore {
+                    result.inkNote = document
+                }
+            }
+        }
+
         return result
     }
 
@@ -75,59 +194,50 @@ enum PNGMetadata {
     /// exceeds safety limits.
     static func extract(fromPNG pngData: Data,
                         limits: ImageSafetyLimits = .runtime) -> (originalPNG: Data, prompt: String)? {
-        let bytes = [UInt8](pngData)
-        guard hasPNGSignature(bytes) else { return nil }
+        guard hasPNGSignature(pngData) else { return nil }
 
-        var metadata = NoteMetadata()
-        var cursor = 8
-        while let chunk = nextChunk(in: bytes, cursor: &cursor) {
-            guard metadata.read(chunk, limits: limits) else { return nil }
+        var original: Data?
+        var prompt: String?
+        var cursor = pngData.startIndex + 8
+        while let chunk = nextChunk(in: pngData, cursor: &cursor) {
+            guard chunk.type == iTXtTypeCode else { continue }
+            if isKeyword(originalPNGKeywordBytes, in: chunk.payload) {
+                guard let decoded = validatedOriginal(chunk.payload, limits: limits) else { return nil }
+                original = decoded
+            } else if isKeyword(promptKeywordBytes, in: chunk.payload) {
+                guard chunk.payload.count <= limits.maxPromptChunkBytes,
+                      let text = parseITXt(chunk.payload), text.count <= limits.maxPromptLength else { return nil }
+                prompt = text
+            }
         }
-        guard let original = metadata.original, let prompt = metadata.prompt else { return nil }
+        guard let original, let prompt else { return nil }
         return (original, prompt)
     }
 
     private struct Chunk {
-        let type: String
-        let payload: ArraySlice<UInt8>
-
-        func hasKeyword(_ keyword: String) -> Bool {
-            type == "iTXt" && isKeyword(keyword, in: payload, dataStart: payload.startIndex, length: payload.count)
-        }
+        let type: UInt32
+        let payload: Data
     }
 
     /// Iterates complete chunks only, and never reads past IEND. A truncated
     /// tail retains the complete metadata preceding it, as in earlier files.
-    private static func nextChunk(in bytes: [UInt8], cursor: inout Int) -> Chunk? {
-        guard cursor + 8 <= bytes.count, let length = readUInt32(bytes, at: cursor) else { return nil }
+    private static func nextChunk(in data: Data, cursor: inout Int) -> Chunk? {
+        let endIndex = data.endIndex
+        guard cursor + 8 <= endIndex,
+              let length = readUInt32(data, at: cursor),
+              let type = readUInt32(data, at: cursor + 4) else { return nil }
         let dataStart = cursor + 8
-        let end = dataStart + Int(length)
-        guard end + 4 <= bytes.count else { return nil }
-        let type = String(bytes: bytes[(cursor + 4)..<dataStart], encoding: .ascii) ?? ""
-        cursor = type == "IEND" ? bytes.count : end + 4
-        return Chunk(type: type, payload: bytes[dataStart..<end])
+        let len = Int(length)
+        let payloadEnd = dataStart + len
+        guard payloadEnd <= endIndex, payloadEnd + 4 <= endIndex else { return nil }
+        cursor = type == iendTypeCode ? endIndex : payloadEnd + 4
+        return Chunk(type: type, payload: data[dataStart..<payloadEnd])
     }
 
-    private struct NoteMetadata {
-        var original: Data?
-        var prompt: String?
-
-        mutating func read(_ chunk: Chunk, limits: ImageSafetyLimits) -> Bool {
-            if chunk.hasKeyword(originalPNGKeyword) {
-                guard let decoded = validatedOriginal(chunk.payload, limits: limits) else { return false }
-                original = decoded
-            } else if chunk.hasKeyword(promptKeyword) {
-                guard chunk.payload.count <= limits.maxPromptChunkBytes,
-                      let text = parseITXt(chunk.payload), text.count <= limits.maxPromptLength else { return false }
-                prompt = text
-            }
-            return true
-        }
-    }
-
-    private static func validatedOriginal(_ payload: ArraySlice<UInt8>, limits: ImageSafetyLimits) -> Data? {
+    private static func validatedOriginal(_ payload: Data, limits: ImageSafetyLimits) -> Data? {
         guard payload.count <= limits.maxOriginalPNGChunkBytes,
-              let text = parseITXt(payload), let decoded = Data(base64Encoded: text),
+              let payloadBytes = parseITXtPayloadBytes(payload),
+              let decoded = Data(base64Encoded: payloadBytes),
               ImageSafety.isSafePNG(decoded, limits: limits),
               decoded.count <= limits.maxEmbeddedImageBytes else { return nil }
         return decoded
@@ -135,40 +245,50 @@ enum PNGMetadata {
 
     static func extractEditorState(fromPNG pngData: Data,
                                    limits: EditorCanvasState.SafetyLimits = .runtime) -> EditorCanvasState? {
-        let bytes = [UInt8](pngData)
-        guard hasPNGSignature(bytes) else { return nil }
+        guard hasPNGSignature(pngData) else { return nil }
         var editorState: EditorCanvasState?
-        var cursor = 8
-        while let chunk = nextChunk(in: bytes, cursor: &cursor) {
-            guard chunk.hasKeyword(editorStateKeyword) else { continue }
+        var cursor = pngData.startIndex + 8
+        while let chunk = nextChunk(in: pngData, cursor: &cursor) {
+            guard chunk.type == iTXtTypeCode,
+                  isKeyword(editorStateKeywordBytes, in: chunk.payload) else { continue }
             guard chunk.payload.count <= limits.maxEditorStateChunkBytes else { return nil }
-            if let text = parseITXt(chunk.payload) {
-                editorState = decodeEditorState(text, limits: limits)
+            if let payloadBytes = parseITXtPayloadBytes(chunk.payload) {
+                editorState = decodeEditorState(payloadBytes, limits: limits)
             }
         }
         return editorState
     }
 
     /// Replaces any Zoomies chunks with the editable note, so the PNG reopens
-    /// in the note flow.
-    static func embed(intoPNG pngData: Data, inkNote: InkNoteDocument) -> Data? {
-        let bytes = [UInt8](pngData)
-        guard hasPNGSignature(bytes), let iendStart = indexOfChunk(named: "IEND", in: bytes),
-              let json = try? JSONEncoder().encode(inkNote) else { return nil }
-        var result = stripZoomiesChunks(from: bytes[0..<iendStart])
-        result.append(makeITXtChunk(keyword: inkNoteKeyword, text: json))
-        result.append(contentsOf: bytes[iendStart...])
+    /// in the note flow. Validates the document and the serialized iTXt chunk
+    /// size against `maxChunkBytes` so we never write a note our own reader
+    /// would reject.
+    static func embed(intoPNG pngData: Data,
+                      inkNote: InkNoteDocument,
+                      maxChunkBytes: Int = maximumInkNoteChunkBytes) -> Data? {
+        guard hasPNGSignature(pngData),
+              inkNote.isSafeToRestore,
+              let iendStart = indexOfChunk(type: iendTypeCode, in: pngData),
+              let json = try? JSONEncoder().encode(inkNote),
+              iTXtPayloadLength(keyword: inkNoteKeyword, textBytesCount: json.count) <= maxChunkBytes else { return nil }
+        let noteChunk = makeITXtChunk(keyword: inkNoteKeyword, text: json)
+        var result = Data()
+        result.reserveCapacity(pngData.count + noteChunk.count)
+        appendStrippingZoomiesChunks(from: pngData, upTo: iendStart, into: &result)
+        result.append(noteChunk)
+        result.append(pngData[iendStart..<pngData.endIndex])
         return result
     }
 
     static func extractInkNote(fromPNG pngData: Data) -> InkNoteDocument? {
-        let bytes = [UInt8](pngData)
-        guard hasPNGSignature(bytes) else { return nil }
-        var cursor = 8
-        while let chunk = nextChunk(in: bytes, cursor: &cursor) {
-            guard chunk.hasKeyword(inkNoteKeyword) else { continue }
-            guard chunk.payload.count <= maximumInkNoteChunkBytes, let text = parseITXt(chunk.payload),
-                  let document = try? JSONDecoder().decode(InkNoteDocument.self, from: Data(text.utf8)),
+        guard hasPNGSignature(pngData) else { return nil }
+        var cursor = pngData.startIndex + 8
+        while let chunk = nextChunk(in: pngData, cursor: &cursor) {
+            guard chunk.type == iTXtTypeCode,
+                  isKeyword(inkNoteKeywordBytes, in: chunk.payload) else { continue }
+            guard chunk.payload.count <= maximumInkNoteChunkBytes,
+                  let payloadBytes = parseITXtPayloadBytes(chunk.payload),
+                  let document = try? JSONDecoder().decode(InkNoteDocument.self, from: payloadBytes),
                   document.isSafeToRestore else { return nil }
             return document
         }
@@ -177,7 +297,7 @@ enum PNGMetadata {
 
     /// True when the data starts with the 8-byte PNG signature.
     static func isPNG(_ data: Data) -> Bool {
-        hasPNGSignature([UInt8](data.prefix(8)))
+        hasPNGSignature(data)
     }
 
     // MARK: - Chunk building
@@ -202,10 +322,9 @@ enum PNGMetadata {
         return try? JSONEncoder().encode(editorState)
     }
 
-    private static func decodeEditorState(_ text: String,
+    private static func decodeEditorState(_ data: Data,
                                           limits: EditorCanvasState.SafetyLimits = .runtime) -> EditorCanvasState? {
-        guard let data = text.data(using: .utf8),
-              let state = try? JSONDecoder().decode(EditorCanvasState.self, from: data),
+        guard let state = try? JSONDecoder().decode(EditorCanvasState.self, from: data),
               state.isSafeToRestore(limits: limits) else {
             return nil
         }
@@ -215,12 +334,11 @@ enum PNGMetadata {
     /// Reads width/height from the IHDR chunk without allocating a bitmap.
     static func pixelDimensions(ofPNG data: Data) -> (width: Int, height: Int)? {
         // Signature + IHDR length/type + width/height fit in the first 24 bytes.
-        let bytes = [UInt8](data.prefix(24))
-        guard hasPNGSignature(bytes), bytes.count >= 24 else { return nil }
-        let type = String(bytes: bytes[12..<16], encoding: .ascii)
-        guard type == "IHDR",
-              let width = readUInt32(bytes, at: 16),
-              let height = readUInt32(bytes, at: 20),
+        guard hasPNGSignature(data), data.count >= 24 else { return nil }
+        let start = data.startIndex
+        guard readUInt32(data, at: start + 12) == ihdrTypeCode,
+              let width = readUInt32(data, at: start + 16),
+              let height = readUInt32(data, at: start + 20),
               width > 0,
               height > 0 else {
             return nil
@@ -228,18 +346,12 @@ enum PNGMetadata {
         return (Int(width), Int(height))
     }
 
-    /// Indexes are absolute positions in `bytes`, so slices work unchanged.
-    private static func isKeyword<Bytes: RandomAccessCollection>(_ keyword: String,
-                                                                 in bytes: Bytes,
-                                                                 dataStart: Int,
-                                                                 length: Int) -> Bool
-        where Bytes.Element == UInt8, Bytes.Index == Int {
-        let keywordBytes = keyword.utf8
-        let keywordEnd = dataStart + keywordBytes.count
-        guard length > keywordBytes.count,
-              dataStart >= bytes.startIndex,
-              keywordEnd < bytes.endIndex else { return false }
-        return bytes[dataStart..<keywordEnd].elementsEqual(keywordBytes) && bytes[keywordEnd] == 0
+    private static func isKeyword(_ keywordBytes: [UInt8], in payload: Data) -> Bool {
+        let count = keywordBytes.count
+        guard payload.count > count else { return false }
+        let start = payload.startIndex
+        let keywordEnd = start + count
+        return payload[start..<keywordEnd].elementsEqual(keywordBytes) && payload[keywordEnd] == 0
     }
 
     private static func assembleChunk(type: String, payload: Data) -> Data {
@@ -256,10 +368,10 @@ enum PNGMetadata {
 
     // MARK: - Chunk parsing
 
-    /// Parses an uncompressed `iTXt` chunk payload and returns its text.
-    /// Accepts a slice with any start index; returns nil for compressed,
-    /// empty, or truncated payloads.
-    static func parseITXt(_ data: ArraySlice<UInt8>) -> String? {
+    /// Parses an uncompressed `iTXt` chunk payload and returns its text byte
+    /// slice without copying or converting through `String`.
+    static func parseITXtPayloadBytes<Bytes: RandomAccessCollection>(_ data: Bytes) -> Bytes.SubSequence?
+        where Bytes.Element == UInt8, Bytes.Index == Int {
         guard let keywordNull = data.firstIndex(of: 0x00),
               String(bytes: data[data.startIndex..<keywordNull], encoding: .utf8) != nil else {
             return nil
@@ -276,19 +388,32 @@ enum PNGMetadata {
         guard let translatedNull = data[cursor..<data.endIndex].firstIndex(of: 0x00) else { return nil }
         cursor = translatedNull + 1
 
-        return String(bytes: data[cursor..<data.endIndex], encoding: .utf8)
+        return data[cursor..<data.endIndex]
     }
 
-    private static func indexOfChunk(named name: String, in bytes: [UInt8]) -> Int? {
-        let nameBytes = name.utf8
-        var index = 8
-        while index + 8 <= bytes.count {
-            guard let length = readUInt32(bytes, at: index) else { return nil }
-            let typeStart = index + 4
-            let dataStart = typeStart + 4
+    /// Parses an uncompressed `iTXt` chunk payload and returns its text.
+    /// Accepts a slice with any start index; returns nil for compressed,
+    /// empty, or truncated payloads.
+    static func parseITXt(_ data: ArraySlice<UInt8>) -> String? {
+        guard let payloadBytes = parseITXtPayloadBytes(data) else { return nil }
+        return String(bytes: payloadBytes, encoding: .utf8)
+    }
+
+    static func parseITXt(_ data: Data) -> String? {
+        guard let payloadBytes = parseITXtPayloadBytes(data) else { return nil }
+        return String(data: payloadBytes, encoding: .utf8)
+    }
+
+    private static func indexOfChunk(type targetType: UInt32, in data: Data) -> Int? {
+        var index = data.startIndex + 8
+        let endIndex = data.endIndex
+        while index + 8 <= endIndex {
+            guard let length = readUInt32(data, at: index),
+                  let type = readUInt32(data, at: index + 4) else { return nil }
+            let dataStart = index + 8
             let len = Int(length)
-            guard dataStart + len + 4 <= bytes.count else { return nil }
-            if bytes[typeStart..<dataStart].elementsEqual(nameBytes) {
+            guard dataStart + len + 4 <= endIndex else { return nil }
+            if type == targetType {
                 return index
             }
             index = dataStart + len + 4
@@ -296,51 +421,64 @@ enum PNGMetadata {
         return nil
     }
 
-    /// Drops every `iTXt` chunk whose keyword is a Zoomies keyword. Matching is
-    /// on the keyword alone, so compressed or malformed Zoomies chunks are
-    /// stripped too rather than left behind next to the fresh ones.
-    private static func stripZoomiesChunks(from bytes: ArraySlice<UInt8>) -> Data {
-        guard bytes.count >= 8 else { return Data(bytes) }
+    /// Appends every chunk before `iendStart` except `iTXt` chunks whose
+    /// keyword is a Zoomies keyword. Matching is on the keyword alone, so
+    /// compressed or malformed Zoomies chunks are stripped too rather than left
+    /// behind next to the fresh ones.
+    private static func appendStrippingZoomiesChunks(from data: Data, upTo iendStart: Int, into result: inout Data) {
+        let start = data.startIndex
+        guard iendStart - start >= 8 else {
+            result.append(data[start..<iendStart])
+            return
+        }
 
-        var result = Data()
-        result.reserveCapacity(bytes.count)
-        result.append(contentsOf: bytes.prefix(8))
-
-        var index = bytes.startIndex + 8
-        while index + 8 <= bytes.endIndex {
-            guard let length = readUInt32(bytes, at: index) else { break }
-            let typeStart = index + 4
-            let dataStart = typeStart + 4
+        var runStart = start
+        var index = start + 8
+        while index + 8 <= iendStart {
+            guard let length = readUInt32(data, at: index),
+                  let type = readUInt32(data, at: index + 4) else { break }
+            let dataStart = index + 8
             let len = Int(length)
             let chunkEnd = dataStart + len + 4
-            guard chunkEnd <= bytes.endIndex else { break }
+            guard chunkEnd <= iendStart else { break }
 
-            let shouldSkip = bytes[typeStart..<dataStart].elementsEqual(iTXtType)
-                && zoomiesKeywords.contains { isKeyword($0, in: bytes, dataStart: dataStart, length: len) }
+            let shouldSkip: Bool
+            if type == iTXtTypeCode {
+                let payload = data[dataStart..<(dataStart + len)]
+                shouldSkip = zoomiesKeywordBytes.contains { isKeyword($0, in: payload) }
+            } else {
+                shouldSkip = false
+            }
 
-            if !shouldSkip {
-                result.append(contentsOf: bytes[index..<chunkEnd])
+            if shouldSkip {
+                if runStart < index {
+                    result.append(data[runStart..<index])
+                }
+                runStart = chunkEnd
             }
             index = chunkEnd
         }
 
-        return result
+        if runStart < index {
+            result.append(data[runStart..<index])
+        }
     }
 
     // MARK: - Bytes & CRC
 
-    private static func hasPNGSignature(_ bytes: [UInt8]) -> Bool {
-        bytes.count >= 8 && Array(bytes[0..<8]) == signature
+    private static func hasPNGSignature(_ data: Data) -> Bool {
+        guard data.count >= 8 else { return false }
+        let start = data.startIndex
+        return data[start..<(start + 8)].elementsEqual(signature)
     }
 
-    /// Big-endian read at an absolute index; works on arrays and slices.
-    private static func readUInt32<Bytes: RandomAccessCollection>(_ bytes: Bytes, at index: Int) -> UInt32?
-        where Bytes.Element == UInt8, Bytes.Index == Int {
-        guard index >= bytes.startIndex, index + 4 <= bytes.endIndex else { return nil }
-        return (UInt32(bytes[index]) << 24)
-            | (UInt32(bytes[index + 1]) << 16)
-            | (UInt32(bytes[index + 2]) << 8)
-            | UInt32(bytes[index + 3])
+    /// Big-endian read at an absolute index; works on `Data` and slices.
+    private static func readUInt32(_ data: Data, at index: Int) -> UInt32? {
+        guard index >= data.startIndex, index + 4 <= data.endIndex else { return nil }
+        return (UInt32(data[index]) << 24)
+            | (UInt32(data[index + 1]) << 16)
+            | (UInt32(data[index + 2]) << 8)
+            | UInt32(data[index + 3])
     }
 
     private static func bigEndianBytes(_ value: UInt32) -> [UInt8] {

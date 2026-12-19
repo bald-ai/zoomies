@@ -231,4 +231,23 @@ final class SettingsTests: XCTestCase {
         let restored = try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(on))
         XCTAssertTrue(restored.experimentalNoteEditor)
     }
+
+    func testNormalizedStripsAlphaLockAndRepairsBareAlphaLockShortcut() {
+        var settings = Settings.default
+        settings.shortcutsCustomized = true
+        settings.shortcuts.screenshotArea = Shortcut(
+            keyCode: UInt32(kVK_ANSI_4),
+            modifierFlags: UInt32(optionKey | shiftKey | alphaLock)
+        )
+        settings.shortcuts.openScratchpad = Shortcut(
+            keyCode: UInt32(kVK_ANSI_A),
+            modifierFlags: UInt32(alphaLock)
+        )
+
+        let result = settings.normalizedReportingRepairs()
+        XCTAssertTrue(result.repairedInvalidFields)
+        XCTAssertEqual(result.settings.shortcuts.screenshotArea.keyCode, UInt32(kVK_ANSI_4))
+        XCTAssertEqual(result.settings.shortcuts.screenshotArea.modifierFlags, UInt32(optionKey | shiftKey))
+        XCTAssertEqual(result.settings.shortcuts.openScratchpad, Shortcuts.default.openScratchpad)
+    }
 }

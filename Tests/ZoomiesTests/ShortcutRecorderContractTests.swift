@@ -85,4 +85,31 @@ final class ShortcutRecorderContractTests: XCTestCase {
         XCTAssertFalse(view.isRecordingShortcut)
         XCTAssertEqual(changes.count, 1)
     }
+
+    func testCapsLockIsStrippedFromRecordedModifiersAndBareKeyWithCapsLockIsRejected() throws {
+        let view = ShortcutRecorderView(frame: NSRect(x: 0, y: 0, width: 200, height: 30))
+        var rejected = 0
+        var changes: [ShortcutRecorderView.RecordedShortcut] = []
+        view.rejectKey = { rejected += 1 }
+        view.onChange = { changes.append($0) }
+
+        try click(view)
+        XCTAssertTrue(view.isRecordingShortcut)
+
+        // Bare letter with Caps Lock active must be rejected.
+        view.keyDown(with: try key(UInt16(kVK_ANSI_A), flags: [.capsLock]))
+        XCTAssertEqual(rejected, 1)
+        XCTAssertTrue(changes.isEmpty)
+        XCTAssertTrue(view.isRecordingShortcut)
+        XCTAssertNil(view.recordedShortcut)
+
+        // Real modifier + Caps Lock must record cleanly without alphaLock.
+        view.keyDown(with: try key(UInt16(kVK_ANSI_4), flags: [.option, .shift, .capsLock]))
+        XCTAssertEqual(rejected, 1)
+        XCTAssertFalse(view.isRecordingShortcut)
+        XCTAssertEqual(changes.count, 1)
+        XCTAssertEqual(changes.first?.keyCode, UInt32(kVK_ANSI_4))
+        XCTAssertEqual(changes.first?.carbonFlags, UInt32(optionKey | shiftKey))
+        XCTAssertEqual((changes.first?.carbonFlags ?? 0) & UInt32(alphaLock), 0)
+    }
 }

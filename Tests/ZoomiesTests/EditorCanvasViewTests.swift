@@ -491,4 +491,168 @@ final class EditorCanvasViewTests: XCTestCase {
         XCTAssertEqual(first, ImageEncoding.pngData(from: image))
         XCTAssertEqual(canvas.editableState()?.baseImagePNG, first)
     }
+
+    func testPenDragDecimatesDenseSubThresholdPointsWhileKeepingEndpointsCrisp() throws {
+        let canvas = EditorCanvasView(image: TestSupport.solidImage(width: 200, height: 100))
+        canvas.setTool(.pen)
+
+        let start = NSPoint(x: 30, y: 40)
+        let end = NSPoint(x: 60.4, y: 40)
+        canvas.mouseDown(with: try mouseEvent(type: .leftMouseDown, canvas: canvas, location: start))
+        // Simulate 120 Hz micro-steps (0.3pt apart = 100 drag events over 30pt).
+        for step in 1...100 {
+            let x = start.x + CGFloat(step) * 0.3
+            canvas.mouseDragged(with: try mouseEvent(type: .leftMouseDragged, canvas: canvas, location: NSPoint(x: x, y: start.y)))
+        }
+        canvas.mouseUp(with: try mouseEvent(type: .leftMouseUp, canvas: canvas, location: end))
+
+        let state = try XCTUnwrap(canvas.editableState())
+        guard case .pen(let points, _, _)? = state.items.first else {
+            return XCTFail("Expected a committed pen stroke")
+        }
+        XCTAssertLessThan(points.count, 30, "Dense sub-threshold drag events should be decimated")
+        XCTAssertGreaterThan(points.count, 5)
+        XCTAssertEqual(points.first?.nsPoint.x ?? 0, start.x, accuracy: 0.01)
+        XCTAssertEqual(points.last?.nsPoint.x ?? 0, end.x, accuracy: 0.01, "Final endpoint must stay crisp")
+    }
+
+    func testClearAllThenUndoKeepsRestoredAnnotationAlignedWithShiftedBaseImageOrigin() throws {
+        let canvas = EditorCanvasView(image: TestSupport.solidImage(width: 100, height: 80, color: .systemBlue))
+        // Shift baseImageOrigin away from (24, 24) as happens when centering a small capture.
+        canvas.ensureDrawableAreaCoversVisibleSize(NSSize(width: 600, height: 400))
+        let shiftedOrigin = canvas.baseImageBounds.origin
+        XCTAssertGreaterThan(shiftedOrigin.x, 24)
+        XCTAssertGreaterThan(shiftedOrigin.y, 24)
+
+        canvas.setTool(.arrow)
+        let start = NSPoint(x: shiftedOrigin.x + 15, y: shiftedOrigin.y + 30)
+        let end = NSPoint(x: shiftedOrigin.x + 75, y: shiftedOrigin.y + 30)
+        canvas.mouseDown(with: try mouseEvent(type: .leftMouseDown, canvas: canvas, location: start))
+        canvas.mouseDragged(with: try mouseEvent(type: .leftMouseDragged, canvas: canvas, location: end))
+        canvas.mouseUp(with: try mouseEvent(type: .leftMouseUp, canvas: canvas, location: end))
+
+        let beforeState = try XCTUnwrap(canvas.editableState())
+        guard case let .arrow(beforeStart, beforeEnd, _, _)? = beforeState.items.first else {
+            return XCTFail("Expected drawn arrow")
+        }
+        let beforeOrigin = try XCTUnwrap(beforeState.baseImageOrigin).nsPoint
+        let relStartBefore = NSPoint(x: beforeStart.nsPoint.x - beforeOrigin.x,
+                                     y: beforeStart.nsPoint.y - beforeOrigin.y)
+        let relEndBefore = NSPoint(x: beforeEnd.nsPoint.x - beforeOrigin.x,
+                                   y: beforeEnd.nsPoint.y - beforeOrigin.y)
+
+        canvas.clearAll()
+        XCTAssertTrue(try XCTUnwrap(canvas.editableState()).items.isEmpty)
+
+        canvas.undo()
+        let afterState = try XCTUnwrap(canvas.editableState())
+        guard case let .arrow(afterStart, afterEnd, _, _)? = afterState.items.first else {
+            return XCTFail("Expected restored arrow after undo")
+        }
+        let afterOrigin = try XCTUnwrap(afterState.baseImageOrigin).nsPoint
+        let relStartAfter = NSPoint(x: afterStart.nsPoint.x - afterOrigin.x,
+                                    y: afterStart.nsPoint.y - afterOrigin.y)
+        let relEndAfter = NSPoint(x: afterEnd.nsPoint.x - afterOrigin.x,
+                                  y: afterEnd.nsPoint.y - afterOrigin.y)
+
+        XCTAssertEqual(relStartAfter.x, relStartBefore.x, accuracy: 0.01)
+        XCTAssertEqual(relStartAfter.y, relStartBefore.y, accuracy: 0.01)
+        XCTAssertEqual(relEndAfter.x, relEndBefore.x, accuracy: 0.01)
+        XCTAssertEqual(relEndAfter.y, relEndBefore.y, accuracy: 0.01)
+        XCTAssertTrue(canvas.selectEditableItem(at: NSPoint(x: canvas.baseImageBounds.minX + 45,
+                                                            y: canvas.baseImageBounds.minY + 30)),
+                      "Restored arrow must hit-test at the exact same position relative to baseImageBounds")
+    }
+
+    func testPerformKeyEquivalentWorksWithCapsLockActive() throws {
+        let canvas = EditorCanvasView(image: TestSupport.solidImage(width: 100, height: 80))
+        var received: [EditorCanvasView.KeyCommand] = []
+        canvas.onKeyCommand = { received.append($0) }
+
+        let cases: [(UInt16, NSEvent.ModifierFlags, String, EditorCanvasView.KeyCommand)] = [
+            (UInt16(kVK_ANSI_Z), [.command, .capsLock], "z", .undo),
+            (UInt16(kVK_ANSI_Z), [.command, .shift, .capsLock], "Z", .redo),
+            (UInt16(kVK_ANSI_C), [.command, .capsLock], "c", .copyToClipboard),
+            (UInt16(kVK_ANSI_X), [.command, .capsLock], "x", .cutSelectionToClipboard),
+            (UInt16(kVK_ANSI_V), [.command, .capsLock], "v", .pasteSelectionInCanvas)
+        ]
+
+        for (code, flags, chars, expected) in cases {
+            received.removeAll()
+            XCTAssertTrue(canvas.performKeyEquivalent(with: try keyEvent(keyCode: code, modifierFlags: flags, characters: chars)),
+                          "Expected performKeyEquivalent to handle \(expected) with Caps Lock active")
+            XCTAssertEqual(received, [expected])
+        }
+    }
+
+    func testCancellingEmptyNewTextBoxPreservesUndoAndRedoStacks() throws {
+        let canvas = EditorCanvasView(image: TestSupport.solidImage(width: 200, height: 120))
+        canvas.setTool(.arrow)
+        // Draw arrow 1
+        canvas.mouseDown(with: try mouseEvent(type: .leftMouseDown, canvas: canvas, location: NSPoint(x: 30, y: 40)))
+        canvas.mouseUp(with: try mouseEvent(type: .leftMouseUp, canvas: canvas, location: NSPoint(x: 80, y: 40)))
+        // Draw arrow 2
+        canvas.mouseDown(with: try mouseEvent(type: .leftMouseDown, canvas: canvas, location: NSPoint(x: 30, y: 70)))
+        canvas.mouseUp(with: try mouseEvent(type: .leftMouseUp, canvas: canvas, location: NSPoint(x: 80, y: 70)))
+        XCTAssertEqual(canvas.editableState()?.items.count, 2)
+
+        // Undo arrow 2 so redoStack has [arrow1, arrow2] and undoStack has [[]].
+        canvas.undo()
+        XCTAssertEqual(canvas.editableState()?.items.count, 1)
+
+        // Open a new text box and cancel via Escape.
+        canvas.setTool(.text)
+        canvas.mouseDown(with: try mouseEvent(type: .leftMouseDown, canvas: canvas, location: NSPoint(x: 100, y: 60)))
+        let escEditor = try XCTUnwrap(canvas.subviews.compactMap { $0 as? NSTextView }.first)
+        escEditor.keyDown(with: try keyEvent(keyCode: 53, modifierFlags: [], characters: ""))
+        XCTAssertEqual(canvas.editableState()?.items.count, 1)
+
+        // Open another new text box and commit empty by clicking away.
+        canvas.mouseDown(with: try mouseEvent(type: .leftMouseDown, canvas: canvas, location: NSPoint(x: 100, y: 60)))
+        canvas.textDidEndEditing(Notification(name: NSText.didEndEditingNotification))
+        XCTAssertEqual(canvas.editableState()?.items.count, 1)
+
+        // Redo must still restore arrow 2 (redoStack was not wiped).
+        canvas.redo()
+        XCTAssertEqual(canvas.editableState()?.items.count, 2, "Cancelling an empty text box must not wipe redoStack")
+
+        // Two undos must take us from 2 -> 1 -> 0 with no phantom no-op undo step.
+        canvas.undo()
+        XCTAssertEqual(canvas.editableState()?.items.count, 1)
+        canvas.undo()
+        XCTAssertEqual(canvas.editableState()?.items.count, 0, "Cancelling an empty text box must not leave a phantom undo step")
+    }
+
+    func testUndoAndRedoWhileActivelyTypingCommitTextFirst() throws {
+        let canvas = EditorCanvasView(image: TestSupport.solidImage(width: 200, height: 120))
+        canvas.setTool(.text)
+        canvas.mouseDown(with: try mouseEvent(type: .leftMouseDown, canvas: canvas, location: NSPoint(x: 50, y: 50)))
+        let editor = try XCTUnwrap(canvas.subviews.compactMap { $0 as? NSTextView }.first)
+        editor.string = "Typed text"
+
+        // Calling undo() while actively typing commits "Typed text" first, then undoes it cleanly.
+        canvas.undo()
+        XCTAssertFalse(canvas.subviews.contains { $0 is NSTextView })
+        XCTAssertEqual(canvas.editableState()?.items.count, 0)
+
+        // Redo restores the committed text rather than having dropped it.
+        canvas.redo()
+        guard case .text(let restored)? = canvas.editableState()?.items.first else {
+            return XCTFail("Expected redo to restore committed typed text")
+        }
+        XCTAssertEqual(restored.text, "Typed text")
+
+        // Calling redo() while actively typing another text box commits it instead of dropping it.
+        canvas.setTool(.text)
+        canvas.mouseDown(with: try mouseEvent(type: .leftMouseDown, canvas: canvas, location: NSPoint(x: 120, y: 100)))
+        let secondEditor = try XCTUnwrap(canvas.subviews.compactMap { $0 as? NSTextView }.first)
+        secondEditor.string = "Keep me"
+        canvas.redo()
+        XCTAssertFalse(canvas.subviews.contains { $0 is NSTextView })
+        let texts = (canvas.editableState()?.items ?? []).compactMap { item -> String? in
+            if case .text(let t) = item { return t.text }
+            return nil
+        }
+        XCTAssertEqual(texts, ["Typed text", "Keep me"])
+    }
 }

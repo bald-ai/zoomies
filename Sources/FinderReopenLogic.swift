@@ -11,38 +11,87 @@ enum FinderReopenDecision: Equatable {
 }
 
 enum FinderReopenLogic {
+    struct Resolved {
+        let decision: FinderReopenDecision
+        let workflowMetadata: WorkflowReopenMetadata?
+        var fileVersion: WorkflowFileVersion? = nil
+    }
+
+    static let selectionChangedTitle = "Finder selection changed"
+    static let selectionChangedMessage = "The selected file changed on disk. Select it again to open the current version."
+
     static func resolve(_ result: Result<FinderSelectionService.Selection, Error>) -> FinderReopenDecision {
+        resolveWithMetadata(result).decision
+    }
+
+    /// Inspects the selected file once, reads full bytes only for PNGs (which
+    /// may carry Zoomies metadata), and runs a single-pass PNG metadata scan so
+    /// callers never re-inspect or re-parse on the main thread. Safe to invoke
+    /// on a background queue.
+    static func resolveWithMetadata(_ result: Result<FinderSelectionService.Selection, Error>,
+                                    limits: ImageSafetyLimits = .runtime,
+                                    readFileContents: (URL) throws -> Data = { try Data(contentsOf: $0) }) -> Resolved {
         switch result {
-        case .success(let selection): return resolve(selection)
-        case .failure(let error): return resolve(error)
+        case .success(let selection): return resolveSelection(selection, limits: limits, readFileContents: readFileContents)
+        case .failure(let error): return Resolved(decision: resolve(error), workflowMetadata: nil)
         }
     }
 
-    private static func resolve(_ selection: FinderSelectionService.Selection) -> FinderReopenDecision {
+    private static func resolveSelection(_ selection: FinderSelectionService.Selection,
+                                         limits: ImageSafetyLimits,
+                                         readFileContents: (URL) throws -> Data) -> Resolved {
         switch selection {
         case .none:
-            return .warning(title: "No Finder Selection", message: "Select an image in Finder, then press the shortcut again.", settingsURL: nil)
+            return Resolved(decision: .warning(title: "No Finder Selection",
+                                               message: "Select an image in Finder, then press the shortcut again.",
+                                               settingsURL: nil),
+                            workflowMetadata: nil)
         case .multiple(let count):
-            return .warning(title: "Multiple Finder Items Selected", message: "Select exactly 1 image in Finder (you selected \(count)), then press the shortcut again.", settingsURL: nil)
+            return Resolved(decision: .warning(title: "Multiple Finder Items Selected",
+                                               message: "Select exactly 1 image in Finder (you selected \(count)), then press the shortcut again.",
+                                               settingsURL: nil),
+                            workflowMetadata: nil)
         case .single(let url):
-            return inspect(url)
+            return inspect(url, limits: limits, readFileContents: readFileContents)
         }
     }
 
-    private static func inspect(_ url: URL) -> FinderReopenDecision {
-        switch ImageSafety.inspectFile(at: url) {
+    private static func inspect(_ url: URL,
+                                limits: ImageSafetyLimits,
+                                readFileContents: (URL) throws -> Data) -> Resolved {
+        let version = WorkflowFileVersion(at: url)
+        let inspected = ImageSafety.inspectAndReadFile(at: url,
+                                                       limits: limits,
+                                                       readDataOnlyWhenSafe: true,
+                                                       readDataOnlyWhenPNG: true,
+                                                       readContents: readFileContents)
+        if let version, !version.matches(url) {
+            return Resolved(decision: .warning(title: selectionChangedTitle, message: selectionChangedMessage,
+                                               settingsURL: nil),
+                            workflowMetadata: nil)
+        }
+        switch inspected.inspection {
         case .tooLarge:
-            return .warning(title: "Image is too large", message: "This image is too large to open safely. Choose a smaller screenshot and try again.", settingsURL: nil)
+            return Resolved(decision: .warning(title: "Image is too large",
+                                               message: "This image is too large to open safely. Choose a smaller screenshot and try again.",
+                                               settingsURL: nil),
+                            workflowMetadata: nil)
         case .notAnImage:
-            return .warning(title: "Not an Image", message: "The selected Finder item is not a readable image.", settingsURL: nil)
+            return Resolved(decision: .warning(title: "Not an Image",
+                                               message: "The selected Finder item is not a readable image.",
+                                               settingsURL: nil),
+                            workflowMetadata: nil)
         case .safe:
-            return note(at: url).map { .openNote(url, $0) } ?? .open(url)
+            if inspected.isPNG, let data = inspected.data, PNGMetadata.isPNG(data) {
+                let extracted = PNGMetadata.extractAll(fromPNG: data, limits: limits)
+                if let inkNote = extracted.inkNote {
+                    return Resolved(decision: .openNote(url, inkNote), workflowMetadata: nil, fileVersion: version)
+                }
+                let metadata = WorkflowReopenMetadataLogic.resolve(safePNGData: data, extracted: extracted, limits: limits)
+                return Resolved(decision: .open(url), workflowMetadata: metadata, fileVersion: version)
+            }
+            return Resolved(decision: .open(url), workflowMetadata: WorkflowReopenMetadata(), fileVersion: version)
         }
-    }
-
-    private static func note(at url: URL) -> InkNoteDocument? {
-        guard url.pathExtension.lowercased() == "png", let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
-        return PNGMetadata.extractInkNote(fromPNG: data)
     }
 
     private static func resolve(_ error: Error) -> FinderReopenDecision {

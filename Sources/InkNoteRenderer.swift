@@ -38,9 +38,46 @@ enum InkNoteRenderer {
         return CGRect(x: 0, y: 0, width: columnWidth, height: ceil(size.height))
     }
 
+    private static let colorCacheLock = NSLock()
+    private static var nsColorCache: [String: NSColor] = [:]
+    private static var cgColorCache: [String: CGColor] = [:]
+
+    static func cachedNSColor(hex: String) -> NSColor {
+        colorCacheLock.lock()
+        if let cached = nsColorCache[hex] {
+            colorCacheLock.unlock()
+            return cached
+        }
+        colorCacheLock.unlock()
+
+        let parsed = NSColor(hex: hex)
+        colorCacheLock.lock()
+        nsColorCache[hex] = parsed
+        cgColorCache[hex] = parsed.cgColor
+        colorCacheLock.unlock()
+        return parsed
+    }
+
+    static func cachedCGColor(hex: String) -> CGColor {
+        colorCacheLock.lock()
+        if let cached = cgColorCache[hex] {
+            colorCacheLock.unlock()
+            return cached
+        }
+        colorCacheLock.unlock()
+
+        let parsed = NSColor(hex: hex)
+        let cg = parsed.cgColor
+        colorCacheLock.lock()
+        nsColorCache[hex] = parsed
+        cgColorCache[hex] = cg
+        colorCacheLock.unlock()
+        return cg
+    }
+
     static func markerItem(_ marker: InkNoteDocument.Marker) -> EditorDrawing.MarkerItem {
         EditorDrawing.MarkerItem(number: marker.number, center: NSPoint(x: marker.x, y: marker.y),
-                                 color: NSColor(hex: marker.color), diameter: markerDiameter)
+                                 color: cachedNSColor(hex: marker.color), diameter: markerDiameter)
     }
 
     static func markerBounds(_ marker: InkNoteDocument.Marker) -> CGRect {
@@ -59,9 +96,16 @@ enum InkNoteRenderer {
     }
 
     /// Paints the page into the current (flipped) graphics context: text,
-    /// then ink, then markers. `paths` caches stroke outlines by item index.
+    /// then ink, then markers. `paths` caches stroke outlines by item index;
+    /// when `dirtyRect` is provided, strokes and markers outside it are skipped.
     /// The editor's text view draws the text itself, so it skips it here.
-    static func draw(_ document: InkNoteDocument, current: InkStroke? = nil, paths: [CGPath] = [], drawsText: Bool = true) {
+    static func draw(_ document: InkNoteDocument,
+                     current: InkStroke? = nil,
+                     currentPath: CGPath? = nil,
+                     paths: [CGPath] = [],
+                     itemBounds cachedBounds: [CGRect] = [],
+                     dirtyRect: CGRect? = nil,
+                     drawsText: Bool = true) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         let text = pageText(document)
         if drawsText, !text.isEmpty {
@@ -69,18 +113,27 @@ enum InkNoteRenderer {
                                     attributes: textAttributes)
         }
         for (index, item) in document.items.enumerated() {
+            if let dirtyRect {
+                let bounds = cachedBounds.indices.contains(index) ? cachedBounds[index] : Self.itemBounds(item)
+                guard bounds.intersects(dirtyRect) else { continue }
+            }
             let path = paths.indices.contains(index) ? paths[index] : InkGeometry.path(for: item.stroke)
             draw(item.stroke, path: path, at: CGPoint(x: item.x, y: item.y), in: context)
         }
-        for marker in document.markers { EditorImageRenderer.drawMarker(markerItem(marker)) }
-        if let current { draw(current, path: InkGeometry.path(for: current), at: .zero, in: context) }
+        for marker in document.markers {
+            if let dirtyRect, !markerBounds(marker).intersects(dirtyRect) { continue }
+            EditorImageRenderer.drawMarker(markerItem(marker))
+        }
+        if let current {
+            draw(current, path: currentPath ?? InkGeometry.path(for: current), at: .zero, in: context)
+        }
     }
 
     static func draw(_ stroke: InkStroke, path: CGPath, at origin: CGPoint, in context: CGContext) {
         context.saveGState()
         context.translateBy(x: origin.x, y: origin.y)
         context.addPath(path)
-        let color = NSColor(hex: stroke.color).cgColor
+        let color = cachedCGColor(hex: stroke.color)
         switch stroke.tool {
         case .highlighter, .shape:
             context.setStrokeColor(stroke.tool == .highlighter ? color.copy(alpha: 0.36) ?? color : color)
@@ -128,11 +181,20 @@ enum InkNoteRenderer {
     }
 
     /// PNG bytes with the editable note embedded, so ⌥⇧2 reopens it.
-    static func pngData(for document: InkNoteDocument) -> Data? {
+    static func pngData(for document: InkNoteDocument,
+                        maxChunkBytes: Int = PNGMetadata.maximumInkNoteChunkBytes) -> Data? {
         guard let image = image(for: document),
-              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-              let png = NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]) else { return nil }
-        return PNGMetadata.embed(intoPNG: png, inkNote: document)
+              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        return pngData(fromCGImage: cgImage, for: document, maxChunkBytes: maxChunkBytes)
+    }
+
+    /// Encodes a pre-rendered note `CGImage` and embeds `document` metadata.
+    /// Safe to run on a background queue once `cgImage` has been rendered on main.
+    static func pngData(fromCGImage cgImage: CGImage,
+                        for document: InkNoteDocument,
+                        maxChunkBytes: Int = PNGMetadata.maximumInkNoteChunkBytes) -> Data? {
+        guard let png = NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]) else { return nil }
+        return PNGMetadata.embed(intoPNG: png, inkNote: document, maxChunkBytes: maxChunkBytes)
     }
 
     private static func renderCanvas(_ document: InkNoteDocument, rect: CGRect) -> NSImage? {

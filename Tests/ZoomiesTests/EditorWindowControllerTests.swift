@@ -173,6 +173,74 @@ final class EditorWindowControllerTests: XCTestCase {
         XCTAssertEqual(controller.currentEditableState()?.items.count, 1)
     }
 
+    func testInteriorDragSkipsChromeInkInvalidationAndClearingChromeInkRunsOnce() throws {
+        _ = NSApplication.shared
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let controller = EditorWindowController(image: TestSupport.solidImage(width: 900, height: 500),
+            settingsStore: SettingsStore(fileURL: root.appendingPathComponent("settings.json")))
+        defer { controller.dismissWithoutCompletion() }
+        let window = try XCTUnwrap(controller.window)
+        let content = try XCTUnwrap(window.contentView)
+        content.layoutSubtreeIfNeeded()
+        let canvas = try XCTUnwrap(findCanvas(in: content))
+        let ink = try XCTUnwrap(findView(EditorChromeInkView.self, in: content))
+
+        var chromeInvalidations: [NSRect?] = []
+        controller.onChromeInkInvalidation = { chromeInvalidations.append($0) }
+
+        // Start clean: draw entirely inside the visible viewport.
+        canvas.setTool(.pen)
+        chromeInvalidations.removeAll()
+        let innerStart = NSPoint(x: canvas.baseImageBounds.minX + 30, y: canvas.baseImageBounds.minY + 30)
+        let innerEnd = NSPoint(x: canvas.baseImageBounds.minX + 120, y: canvas.baseImageBounds.minY + 90)
+        canvas.mouseDown(with: mouseEvent(type: .leftMouseDown, canvas: canvas, location: innerStart))
+        XCTAssertTrue(chromeInvalidations.isEmpty, "Interior mouseDown must not invalidate chromeInkView")
+        canvas.mouseDragged(with: mouseEvent(type: .leftMouseDragged, canvas: canvas, location: innerEnd))
+        XCTAssertTrue(chromeInvalidations.isEmpty, "Interior drag must not invalidate chromeInkView")
+        canvas.mouseUp(with: mouseEvent(type: .leftMouseUp, canvas: canvas, location: innerEnd))
+        XCTAssertTrue(chromeInvalidations.isEmpty, "Interior mouseUp must not invalidate chromeInkView")
+
+        // Now draw from empty chrome into the viewport -> chromeInkView MUST invalidate
+        // (and drag must use a partial rect smaller than chromeInkView.bounds).
+        let chromeStart = NSPoint(x: 80, y: content.bounds.height - 60)
+        let chromeEnd = NSPoint(x: 300, y: content.bounds.height / 2)
+        XCTAssertTrue(controller.handleChromeMouseEvent(try mouseEvent(.leftMouseDown, at: chromeStart, in: window), isKeyWindow: true))
+        XCTAssertEqual(chromeInvalidations.count, 1)
+        chromeInvalidations.removeAll()
+        XCTAssertTrue(controller.handleChromeMouseEvent(try mouseEvent(.leftMouseDragged, at: chromeEnd, in: window), isKeyWindow: true))
+        XCTAssertEqual(chromeInvalidations.count, 1)
+        let partialRect = try XCTUnwrap(chromeInvalidations.first ?? nil)
+        XCTAssertTrue(partialRect.width < ink.bounds.width || partialRect.height < ink.bounds.height,
+                      "Chrome drag must invalidate a partial dirty rect rather than the full bounds")
+        XCTAssertTrue(controller.handleChromeMouseEvent(try mouseEvent(.leftMouseUp, at: chromeEnd, in: window), isKeyWindow: true))
+
+        // Undoing the chrome stroke needs one clearing invalidation, and a subsequent
+        // interior invalidation must skip chromeInkView again.
+        chromeInvalidations.removeAll()
+        canvas.undo()
+        XCTAssertEqual(chromeInvalidations.count, 1, "Clearing the last overflowing stroke must invalidate chromeInkView once")
+        chromeInvalidations.removeAll()
+        canvas.needsDisplay = true
+        XCTAssertTrue(chromeInvalidations.isEmpty, "Once chrome ink is clean, further interior redraws must skip chromeInkView")
+    }
+
+    func testEditorNotePreviewBarMemoizesHeightAndUpdatesOnTextOrWidthChange() {
+        let bar = EditorNotePreviewBar(text: "First line of note text", maxHeight: 200)
+        let initial = bar.textHeight(forWidth: 300)
+        XCTAssertGreaterThan(initial, 0)
+        XCTAssertEqual(bar.textHeight(forWidth: 300), initial, accuracy: 0.01)
+
+        // Narrower width wraps and increases height.
+        let narrow = bar.textHeight(forWidth: 80)
+        XCTAssertGreaterThan(narrow, initial)
+
+        // Changing text invalidates the memoized height.
+        bar.text = "Line 1\nLine 2\nLine 3\nLine 4"
+        let taller = bar.textHeight(forWidth: 300)
+        XCTAssertGreaterThan(taller, initial)
+    }
+
     func testChromePressLeavesClickToolsControlsAndInactiveWindowsAlone() throws {
         _ = NSApplication.shared
         let root = try TestSupport.makeTemporaryDirectory()
@@ -699,6 +767,190 @@ final class EditorWindowControllerTests: XCTestCase {
                        "manual zoom must not resize subsequently created annotations")
         let diameterAfter = try placeMarkerAndGetDiameter(on: canvas, at: NSPoint(x: 150, y: 40))
         XCTAssertEqual(diameterAfter, fontSizeAfter, accuracy: 0.01)
+    }
+
+    func testClearAndUndoInEditorWindowReCentersAndAlignsAnnotations() throws {
+        _ = NSApplication.shared
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let controller = EditorWindowController(image: TestSupport.solidImage(width: 100, height: 80),
+            settingsStore: SettingsStore(fileURL: root.appendingPathComponent("settings.json")))
+        defer { controller.dismissWithoutCompletion() }
+        let canvas = try XCTUnwrap(findCanvas(in: controller.window?.contentView))
+        let scroll = try XCTUnwrap(canvas.enclosingScrollView)
+
+        let start = NSPoint(x: canvas.baseImageBounds.minX + 10, y: canvas.baseImageBounds.minY + 20)
+        let end = NSPoint(x: canvas.baseImageBounds.minX + 70, y: canvas.baseImageBounds.minY + 20)
+        drawStroke(on: canvas, from: start, to: end)
+        XCTAssertEqual(controller.currentEditableState()?.items.count, 1)
+
+        canvas.onKeyCommand?(.clear)
+        XCTAssertEqual(controller.currentEditableState()?.items.count, 0)
+        try assertCanvasIsNotScrollable(scroll)
+
+        canvas.onKeyCommand?(.undo)
+        XCTAssertEqual(controller.currentEditableState()?.items.count, 1)
+        XCTAssertTrue(canvas.selectEditableItem(at: NSPoint(x: canvas.baseImageBounds.minX + 40,
+                                                            y: canvas.baseImageBounds.minY + 20)))
+    }
+
+    func testCapsLockDoesNotBreakWindowMonitorOrMarkerNotePopoverShortcuts() throws {
+        _ = NSApplication.shared
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let controller = EditorWindowController(image: TestSupport.solidImage(width: 100, height: 80),
+            settingsStore: SettingsStore(fileURL: root.appendingPathComponent("settings.json")))
+        defer { controller.dismissWithoutCompletion() }
+        let window = try XCTUnwrap(controller.window)
+        let canvas = try XCTUnwrap(findCanvas(in: window.contentView))
+        XCTAssertTrue(window.makeFirstResponder(canvas))
+
+        drawStroke(on: canvas, from: NSPoint(x: 10, y: 20), to: NSPoint(x: 70, y: 20))
+        XCTAssertEqual(controller.currentEditableState()?.items.count, 1)
+
+        // EditorWindow.performKeyEquivalent with Caps Lock
+        XCTAssertTrue(window.performKeyEquivalent(with: try keyEvent(
+            keyCode: UInt16(kVK_ANSI_Z), modifierFlags: [.command, .capsLock], characters: "z"
+        )))
+        XCTAssertEqual(controller.currentEditableState()?.items.count, 0)
+        XCTAssertTrue(window.performKeyEquivalent(with: try keyEvent(
+            keyCode: UInt16(kVK_ANSI_Z), modifierFlags: [.command, .shift, .capsLock], characters: "Z"
+        )))
+        XCTAssertEqual(controller.currentEditableState()?.items.count, 1)
+
+        // EditorWindowController.handleMonitoredEvent with Caps Lock
+        let capsUndo = try keyEvent(keyCode: UInt16(kVK_ANSI_Z), modifierFlags: [.command, .capsLock], characters: "z")
+        XCTAssertNil(controller.handleMonitoredEvent(capsUndo, isKeyWindow: true, isEditingText: false))
+        XCTAssertEqual(controller.currentEditableState()?.items.count, 0)
+        let capsRedo = try keyEvent(keyCode: UInt16(kVK_ANSI_Z), modifierFlags: [.command, .shift, .capsLock], characters: "Z")
+        XCTAssertNil(controller.handleMonitoredEvent(capsRedo, isKeyWindow: true, isEditingText: false))
+        XCTAssertEqual(controller.currentEditableState()?.items.count, 1)
+
+        // MarkerNoteField.handleEditingShortcut with Caps Lock
+        let popoverHost = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 60),
+                                   styleMask: [.titled], backing: .buffered, defer: false)
+        popoverHost.isReleasedWhenClosed = false
+        defer { popoverHost.close() }
+        let field = MarkerNoteField(string: "hello")
+        field.frame = NSRect(x: 10, y: 10, width: 300, height: 24)
+        popoverHost.contentView?.addSubview(field)
+        XCTAssertTrue(popoverHost.makeFirstResponder(field))
+        XCTAssertNotNil(field.currentEditor())
+        XCTAssertTrue(field.handleEditingShortcut(try keyEvent(keyCode: UInt16(kVK_ANSI_A), modifierFlags: [.command, .capsLock], characters: "a")))
+        XCTAssertTrue(field.handleEditingShortcut(try keyEvent(keyCode: UInt16(kVK_ANSI_Z), modifierFlags: [.command, .capsLock], characters: "z")))
+        XCTAssertTrue(field.handleEditingShortcut(try keyEvent(keyCode: UInt16(kVK_ANSI_Z), modifierFlags: [.command, .shift, .capsLock], characters: "Z")))
+    }
+
+    func testWindowSizingUsesTargetScreenBackingScaleFactor() throws {
+        _ = NSApplication.shared
+        final class StubScreen: NSScreen {
+            private let stubScale: CGFloat
+            private let stubVisibleFrame: NSRect
+            init(scale: CGFloat, visibleFrame: NSRect) {
+                self.stubScale = scale
+                self.stubVisibleFrame = visibleFrame
+                super.init()
+            }
+            override var backingScaleFactor: CGFloat { stubScale }
+            override var visibleFrame: NSRect { stubVisibleFrame }
+            override var frame: NSRect { stubVisibleFrame }
+        }
+
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let store = SettingsStore(fileURL: root.appendingPathComponent("settings.json"))
+        let image = TestSupport.solidImage(width: 1200, height: 700)
+        let screenFrame = NSRect(x: 0, y: 0, width: 2400, height: 1600)
+
+        let oneX = EditorWindowController(image: image,
+                                          settingsStore: store,
+                                          targetScreen: StubScreen(scale: 1.0, visibleFrame: screenFrame))
+        defer { oneX.dismissWithoutCompletion() }
+        let twoX = EditorWindowController(image: image,
+                                          settingsStore: store,
+                                          targetScreen: StubScreen(scale: 2.0, visibleFrame: screenFrame))
+        defer { twoX.dismissWithoutCompletion() }
+
+        let oneXFrame = try XCTUnwrap(oneX.window).frame
+        let twoXFrame = try XCTUnwrap(twoX.window).frame
+        XCTAssertGreaterThan(oneXFrame.width, twoXFrame.width + 400,
+                             "1x target screen must size window for 1200pt width vs 600pt on 2x target screen")
+        XCTAssertGreaterThan(oneXFrame.height, twoXFrame.height + 250,
+                             "1x target screen must size window for 700pt height vs 350pt on 2x target screen")
+    }
+
+    func testChromeInkViewDoesNotBleedIntoOverlappingExcludedRects() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let content = try XCTUnwrap(window.contentView)
+
+        let canvas = EditorCanvasView(image: TestSupport.solidImage(width: 240, height: 140, color: .systemBlue))
+        canvas.frame = NSRect(x: 0, y: 0, width: 300, height: 200)
+        canvas.setColor(.systemRed)
+        // Draw a thick red horizontal line spanning y=100 across the entire width.
+        canvas.setTool(.line)
+        canvas.mouseDown(with: mouseEvent(type: .leftMouseDown, canvas: canvas, location: NSPoint(x: 10, y: 100)))
+        canvas.mouseUp(with: mouseEvent(type: .leftMouseUp, canvas: canvas, location: NSPoint(x: 290, y: 100)))
+
+        let ink = EditorChromeInkView(frame: content.bounds)
+        ink.canvas = canvas
+        content.addSubview(ink)
+        content.addSubview(canvas)
+        content.layoutSubtreeIfNeeded()
+
+        // Three overlapping exclusion rects crossing y=100 in ink coordinates (converted to window coords):
+        // - rectA: x 60..160
+        // - rectB: x 100..220 (overlaps rectA on 100..160 -> even-odd used to flip parity back ON!)
+        // - rectC: x 120..180 (triple overlap on 120..160)
+        let rectA = ink.convert(NSRect(x: 60, y: 80, width: 100, height: 40), to: nil)
+        let rectB = ink.convert(NSRect(x: 100, y: 80, width: 120, height: 40), to: nil)
+        let rectC = ink.convert(NSRect(x: 120, y: 80, width: 60, height: 40), to: nil)
+        ink.excludedWindowRects = { [rectA, rectB, rectC] }
+
+        let rep = try XCTUnwrap(ImageSafety.makeBitmapRep(pixelsWide: 300, pixelsHigh: 200))
+        let bitmapContext = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: rep))
+        let cg = bitmapContext.cgContext
+        // Pre-fill with solid blue so we also verify `.clear` inside the transparency layer preserves background pixels.
+        cg.setFillColor(NSColor.systemBlue.cgColor)
+        cg.fill(CGRect(x: 0, y: 0, width: 300, height: 200))
+        // Flip to match EditorChromeInkView.isFlipped == true.
+        cg.translateBy(x: 0, y: 200)
+        cg.scaleBy(x: 1, y: -1)
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
+        ink.draw(ink.bounds)
+        NSGraphicsContext.restoreGraphicsState()
+
+        func sample(x: Int, y: Int) throws -> NSColor {
+            try XCTUnwrap(rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+        }
+
+        // Outside excluded rects (x=30, x=260): red stroke must paint.
+        let outsideLeft = try sample(x: 30, y: 100)
+        XCTAssertGreaterThan(outsideLeft.redComponent, 0.7)
+        let outsideRight = try sample(x: 260, y: 100)
+        XCTAssertGreaterThan(outsideRight.redComponent, 0.7)
+
+        // Single excluded rect (x=80): must remain blue (no red bleed, no alpha erase).
+        let singleExcluded = try sample(x: 80, y: 100)
+        XCTAssertLessThan(singleExcluded.redComponent, 0.2, "Single excluded rect must block chrome ink")
+        XCTAssertGreaterThan(singleExcluded.blueComponent, 0.7, "Transparency layer clear must preserve underlying background")
+
+        // Double-overlap excluded rect (x=110, x=170): even-odd would bleed red here; must remain blue!
+        for x in [110, 170] {
+            let doubleOverlap = try sample(x: x, y: 100)
+            XCTAssertLessThan(doubleOverlap.redComponent, 0.2, "Overlapping excluded rects must not bleed ink at x=\(x)")
+            XCTAssertGreaterThan(doubleOverlap.blueComponent, 0.7, "Background must remain intact at x=\(x)")
+        }
+
+        // Triple-overlap excluded rect (x=140): must remain blue!
+        let tripleOverlap = try sample(x: 140, y: 100)
+        XCTAssertLessThan(tripleOverlap.redComponent, 0.2, "Triple-overlapping excluded rects must not bleed ink")
+        XCTAssertGreaterThan(tripleOverlap.blueComponent, 0.7)
     }
 
     private func newTextEditorFontSize(on canvas: EditorCanvasView) throws -> CGFloat {

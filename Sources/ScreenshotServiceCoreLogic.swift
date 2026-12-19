@@ -15,18 +15,57 @@ enum ScreenshotServiceCoreLogic {
     static func resizedImageIfNeeded(_ image: NSImage, maxWidth: Int) -> NSImage {
         guard maxWidth > 0 else { return image }
 
-        let originalSize = image.size
-        guard originalSize.width > CGFloat(maxWidth) else { return image }
-
-        let scale = CGFloat(maxWidth) / originalSize.width
-        let newSize = NSSize(width: CGFloat(maxWidth), height: originalSize.height * scale)
-        return NSImage(size: newSize, flipped: false) { rect in
-            image.draw(in: rect,
-                       from: NSRect(origin: .zero, size: originalSize),
-                       operation: .copy,
-                       fraction: 1.0)
-            return true
+        let nativePixelSize = pixelSize(of: image)
+        guard nativePixelSize.width > CGFloat(maxWidth),
+              nativePixelSize.width > 0,
+              nativePixelSize.height > 0 else {
+            return image
         }
+
+        let scale = CGFloat(maxWidth) / nativePixelSize.width
+        let targetWidth = maxWidth
+        let targetHeight = max(1, Int((nativePixelSize.height * scale).rounded()))
+        guard let rep = ImageSafety.makeBitmapRep(pixelsWide: targetWidth, pixelsHigh: targetHeight),
+              let context = NSGraphicsContext(bitmapImageRep: rep) else {
+            return image
+        }
+
+        let targetSize = NSSize(width: CGFloat(targetWidth), height: CGFloat(targetHeight))
+        rep.size = targetSize
+
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = context
+        context.imageInterpolation = .high
+        image.draw(in: NSRect(origin: .zero, size: targetSize),
+                   from: .zero,
+                   operation: .copy,
+                   fraction: 1.0)
+
+        let resized = NSImage(size: targetSize)
+        resized.addRepresentation(rep)
+        return resized
+    }
+
+    private static func pixelSize(of image: NSImage) -> NSSize {
+        if let largestBitmap = image.representations
+            .compactMap({ $0 as? NSBitmapImageRep })
+            .max(by: { lhs, rhs in
+                (ImageSafety.pixelCount(width: lhs.pixelsWide, height: lhs.pixelsHigh) ?? 0)
+                    < (ImageSafety.pixelCount(width: rhs.pixelsWide, height: rhs.pixelsHigh) ?? 0)
+            }),
+           largestBitmap.pixelsWide > 0,
+           largestBitmap.pixelsHigh > 0 {
+            return NSSize(width: CGFloat(largestBitmap.pixelsWide), height: CGFloat(largestBitmap.pixelsHigh))
+        }
+
+        if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+           cgImage.width > 0,
+           cgImage.height > 0 {
+            return NSSize(width: CGFloat(cgImage.width), height: CGFloat(cgImage.height))
+        }
+
+        return image.size
     }
 
     static func uniqueScreenshotURL(in directory: URL, baseName: String, fileExists: (String) -> Bool) -> URL {

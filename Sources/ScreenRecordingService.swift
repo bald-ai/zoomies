@@ -127,11 +127,16 @@ final class ScreenRecordingService: NSObject {
         case .idle, .stopping:
             return
         case .starting:
-            // Startup owns the stream; remember the request and let it
-            // finish/cancel safely through the same finalize path.
+            // Startup owns the stream until startCapture() finishes; once it
+            // has completed, startCapture()'s task has already exited and we
+            // must drive finalization ourselves.
             pendingStop = true
             state = .stopping
             notify()
+            if #available(macOS 15, *), session?.startCaptureCompleted == true {
+                let id = sessionID
+                Task { await self.runFinish(sessionID: id) }
+            }
         case .recording:
             state = .stopping
             stopPollTimer()
@@ -185,6 +190,7 @@ final class ScreenRecordingService: NSObject {
             }
 
             try await session.stream.startCapture()
+            session.startCaptureCompleted = true
             Self.logger.notice("Stream startup completed; state=\(String(describing: self.state), privacy: .public)")
 
             guard !self.isStale(sessionID: id) else { return }
@@ -477,8 +483,8 @@ final class ScreenRecordingService: NSObject {
     }
 
     func handleStreamDidStop(sessionID id: UUID, error: Error) {
-        // Unexpected mid-recording stream death: stop and save what we have.
-        guard state == .recording, !isStale(sessionID: id) else { return }
+        // Unexpected startup or mid-recording stream death: stop and save what we have.
+        guard (state == .starting || state == .recording), !isStale(sessionID: id) else { return }
         stop()
     }
 
@@ -665,6 +671,7 @@ final class ScreenRecordingSession {
     var candidateDisplayID: CGDirectDisplayID?
     var candidateSince: TimeInterval = 0
     var filterUpdateInProgress = false
+    var startCaptureCompleted = false
     var writerStarted = false
     var finalizationStarted = false
     var finalized = false

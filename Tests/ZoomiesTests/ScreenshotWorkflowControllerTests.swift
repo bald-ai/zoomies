@@ -150,10 +150,10 @@ final class ScreenshotWorkflowControllerTests: XCTestCase {
         let fileURL = root.appendingPathComponent("pending-shot.png")
         let clipboardDirectory = root.appendingPathComponent("clipboard", isDirectory: true)
         let initialImage = TestSupport.solidImage(width: 80, height: 40, color: .systemBlue)
-        let initialPersistence = Task<URL, Error> {
+        let initialPersistence = Task<ScreenshotService.PersistedCapture, Error> {
             try await Task.sleep(nanoseconds: 150_000_000)
             try TestSupport.writeSolidImagePNG(to: fileURL, width: 80, height: 40, color: .systemBlue)
-            return fileURL
+            return .init(url: fileURL)
         }
 
         let workflow = try makeWorkflow(root: root,
@@ -221,9 +221,9 @@ final class ScreenshotWorkflowControllerTests: XCTestCase {
         XCTAssertNil(WorkflowReopenMetadataLogic.resolve(fileURL: fileURL, initialImage: initialImage).cleanOriginalPNG,
                      "Fresh captures must not be PNG-encoded up front")
 
-        let persistence = Task<URL, Error> {
+        let persistence = Task<ScreenshotService.PersistedCapture, Error> {
             try XCTUnwrap(ImageEncoding.pngData(from: initialImage)).write(to: fileURL)
-            return fileURL
+            return .init(url: fileURL)
         }
         let workflow = try makeWorkflow(root: root,
                                         fileURL: fileURL,
@@ -411,7 +411,7 @@ final class ScreenshotWorkflowControllerTests: XCTestCase {
         let fileURL = root.appendingPathComponent("shot.png")
         let clipboardDirectory = root.appendingPathComponent("clipboard", isDirectory: true)
         let initialImage = TestSupport.solidImage(width: 80, height: 40, color: .systemBlue)
-        let delayedPersistence = Task<URL, Error> {
+        let delayedPersistence = Task<ScreenshotService.PersistedCapture, Error> {
             try await Task.sleep(nanoseconds: 150_000_000)
             try TestSupport.writeSolidImagePNG(
                 to: fileURL,
@@ -419,7 +419,7 @@ final class ScreenshotWorkflowControllerTests: XCTestCase {
                 height: 40,
                 color: .systemBlue
             )
-            return fileURL
+            return .init(url: fileURL)
         }
         let workflow = try makeWorkflow(
             root: root,
@@ -514,7 +514,7 @@ final class ScreenshotWorkflowControllerTests: XCTestCase {
         let fileURL = root.appendingPathComponent("pending-shot.png")
         let clipboardDirectory = root.appendingPathComponent("clipboard", isDirectory: true)
         let initialImage = TestSupport.solidImage(width: 80, height: 40, color: .systemBlue)
-        let failedPersistence = Task<URL, Error> {
+        let failedPersistence = Task<ScreenshotService.PersistedCapture, Error> {
             throw NSError(
                 domain: "ZoomiesTests",
                 code: 2,
@@ -818,8 +818,13 @@ final class ScreenshotWorkflowControllerTests: XCTestCase {
         wait(for: [done], timeout: 2.0)
 
         let savedData = try Data(contentsOf: fileURL)
-        let extracted = PNGMetadata.extract(fromPNG: savedData)
-        XCTAssertEqual(extracted?.prompt, "keep my drawing", "Note text must survive a note-only save on an annotated reopen.")
+        let all = PNGMetadata.extractAll(fromPNG: savedData)
+        XCTAssertNil(all.originalPNG, "Redundant Zoomies-OriginalPNG-v1 should be omitted when editorState is embedded.")
+        XCTAssertEqual(all.prompt, "keep my drawing", "Note text must survive a note-only save on an annotated reopen.")
+        XCTAssertEqual(all.editorState?.items.count, 1)
+        let reopened = WorkflowReopenMetadataLogic.resolve(fileData: savedData)
+        XCTAssertEqual(reopened.prompt, "keep my drawing")
+        XCTAssertEqual(reopened.editorState?.items.count, 1)
     }
 
     func testDeleteConfirmationAlertWiring() {
@@ -921,6 +926,61 @@ final class ScreenshotWorkflowControllerTests: XCTestCase {
         wait(for: [done], timeout: 2.0)
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+    }
+
+    func testDeleteFreshCaptureAfterMetadataChanges() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let fileURL = root.appendingPathComponent("shot.png")
+        let initialImage = TestSupport.solidImage(width: 80, height: 40)
+        let persistence = Task<ScreenshotService.PersistedCapture, Error> {
+            try TestSupport.writeSolidImagePNG(to: fileURL, width: 80, height: 40)
+            let saved = ScreenshotService.PersistedCapture(url: fileURL)
+            // Finder and sync tools can change file metadata after publication.
+            let attribute = Data("Zoomies test metadata".utf8)
+            let setResult = attribute.withUnsafeBytes { bytes in
+                setxattr(fileURL.path, "com.apple.metadata:kMDItemFinderComment",
+                         bytes.baseAddress, bytes.count, 0, 0)
+            }
+            XCTAssertEqual(setResult, 0)
+            return saved
+        }
+        let done = expectation(description: "delete closes screenshot flow")
+        let workflow = try makeWorkflow(root: root, fileURL: fileURL,
+                                        clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                        initialImage: initialImage,
+                                        initialFilePersistence: persistence,
+                                        initialScreenshotCounter: 1,
+                                        writeOriginalFile: false,
+                                        errorPresenter: { title, _ in
+                                            XCTFail(title)
+                                            done.fulfill()
+                                        })
+        workflow.onFinish = { done.fulfill() }
+
+        workflow.handleRenameAction(.delete)
+        wait(for: [done], timeout: 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+    }
+
+    func testDeleteClosesWorkflowAndKeepsReplacementAtScreenshotPath() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let fileURL = root.appendingPathComponent("shot.png")
+        var warnings: [String] = []
+        var finished = false
+        let workflow = try makeWorkflow(root: root, fileURL: fileURL,
+                                        clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                        errorPresenter: { title, _ in warnings.append(title) })
+        workflow.onFinish = { finished = true }
+        let replacement = Data("An unrelated file".utf8)
+        try replacement.write(to: fileURL, options: .atomic)
+
+        workflow.handleRenameAction(.delete)
+
+        XCTAssertTrue(finished)
+        XCTAssertEqual(try Data(contentsOf: fileURL), replacement)
+        XCTAssertEqual(warnings, ["Screenshot kept"])
     }
 
     func testBackupFailureWarnsButSaveContinues() throws {
@@ -1100,15 +1160,1285 @@ final class ScreenshotWorkflowControllerTests: XCTestCase {
         }
     }
 
+    func testAnnotatedAndNotedSaveOmitsOriginalPNGChunkAndRoundTripsBoth() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let fileURL = root.appendingPathComponent("annotated-noted.png")
+        let clipboardDirectory = root.appendingPathComponent("clipboard", isDirectory: true)
+        let workflow = try makeWorkflow(root: root, fileURL: fileURL, clipboardDirectory: clipboardDirectory)
+
+        let basePNG = try Data(contentsOf: fileURL)
+        let state = EditorCanvasState(
+            baseImagePNG: basePNG,
+            items: [.rect(rect: .init(NSRect(x: 10, y: 10, width: 30, height: 15)),
+                          color: .init(.systemRed), lineWidth: 4)]
+        )
+        workflow.pendingNoteText = "Fix alignment"
+        let finished = expectation(description: "annotated+noted saved")
+        workflow.onFinish = { finished.fulfill() }
+
+        let edited = TestSupport.solidImage(width: 80, height: 40, color: .systemGreen)
+        workflow.handleEditorCompletion(editedImage: edited, action: .saveOnly, editorState: state)
+        wait(for: [finished], timeout: 2.0)
+
+        let savedBytes = try Data(contentsOf: fileURL)
+        XCTAssertNil(PNGMetadata.extract(fromPNG: savedBytes), "Zoomies-OriginalPNG-v1 must be omitted when editorState is embedded")
+
+        let all = PNGMetadata.extractAll(fromPNG: savedBytes)
+        XCTAssertNil(all.originalPNG)
+        XCTAssertEqual(all.prompt, "Fix alignment")
+        XCTAssertEqual(all.editorState?.items, state.items)
+
+        // Reopen into a fresh workflow and verify both note and editor state survive.
+        let reopened = try makeWorkflow(root: root, fileURL: fileURL, clipboardDirectory: clipboardDirectory, writeOriginalFile: false)
+        XCTAssertEqual(reopened.pendingNoteText, "Fix alignment")
+        let metadata = WorkflowReopenMetadataLogic.resolve(fileURL: fileURL, initialImage: nil)
+        XCTAssertEqual(metadata.prompt, "Fix alignment")
+        XCTAssertEqual(metadata.editorState?.items, state.items)
+        XCTAssertNotNil(metadata.image)
+    }
+
+    func testOffMainSaveRunsWriterOffMainAndPublishesPreloadedImageOnMain() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let fileURL = root.appendingPathComponent("async-shot.png")
+        try TestSupport.writeSolidImagePNG(to: fileURL, width: 80, height: 40)
+
+        var wroteOffMain = false
+        var copiedOnMain = false
+        var copiedObjects: [any NSPasteboardWriting] = []
+        let settingsStore = SettingsStore(fileManager: .default, fileURL: root.appendingPathComponent("settings.json"))
+        settingsStore.load()
+        let clipboard = ClipboardService(fileManager: .default,
+                                         cacheDirectory: root.appendingPathComponent("clipboard", isDirectory: true),
+                                         pasteboardWriter: { objects in
+                                             copiedOnMain = Thread.isMainThread
+                                             copiedObjects = objects
+                                             return true
+                                         })
+        // Uses the default background + main-thread delivery runners.
+        let workflow = ScreenshotWorkflowController(
+            fileURL: fileURL,
+            settingsStore: settingsStore,
+            clipboardService: clipboard,
+            backupService: BackupService(backupsDirectory: root.appendingPathComponent("backups", isDirectory: true)),
+            sourceScreen: nil,
+            escapeKeyDeletesFile: true,
+            imageDataWriter: { data, outputURL, originalURL in
+                wroteOffMain = !Thread.isMainThread
+                return try WorkflowImagePersistenceLogic.writeEncodedImageData(data, to: outputURL, originalURL: originalURL)
+            },
+            errorPresenter: { title, msg in XCTFail("Unexpected error: \(title) - \(msg)") }
+        )
+
+        let finished = expectation(description: "async copy+save finished")
+        workflow.onFinish = {
+            XCTAssertTrue(Thread.isMainThread)
+            finished.fulfill()
+        }
+
+        let edited = TestSupport.solidImage(width: 120, height: 60, color: .systemRed)
+        workflow.handleEditorCompletion(editedImage: edited, action: .copyAndSave)
+        wait(for: [finished], timeout: 3.0)
+
+        XCTAssertTrue(wroteOffMain, "Encoding and file writing should run off the main thread")
+        XCTAssertTrue(copiedOnMain, "Pasteboard publication must occur on the main thread")
+        XCTAssertEqual(copiedObjects.count, 2)
+        XCTAssertTrue((copiedObjects[1] as? NSImage) === edited, "Copy+Save must reuse the in-memory image without re-decoding from disk")
+    }
+
+    func testClearingNoteOnReopenedScreenshotRemovesBurnedNoteAcrossAllActions() throws {
+        for route in ["save", "copyAndSave", "copyAndDelete", "noteThenRenameSave"] {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { TestSupport.removeIfExists(root) }
+            let fileURL = root.appendingPathComponent("noted.png")
+            let clipboardDirectory = root.appendingPathComponent("clipboard", isDirectory: true)
+
+            // 1. Save a screenshot with a burned-in note.
+            let initialWorkflow = try makeWorkflow(root: root, fileURL: fileURL, clipboardDirectory: clipboardDirectory)
+            let cleanDimensions = try XCTUnwrap(PNGMetadata.pixelDimensions(ofPNG: try Data(contentsOf: fileURL)))
+            let initialDone = expectation(description: "initial save \(route)")
+            initialWorkflow.onFinish = { initialDone.fulfill() }
+            initialWorkflow.handleNoteAction(.save(text: "old burned note"))
+            wait(for: [initialDone], timeout: 2.0)
+
+            let burnedDimensions = try XCTUnwrap(PNGMetadata.pixelDimensions(ofPNG: try Data(contentsOf: fileURL)))
+            XCTAssertGreaterThan(burnedDimensions.height, cleanDimensions.height, route)
+            XCTAssertEqual(PNGMetadata.extractAll(fromPNG: try Data(contentsOf: fileURL)).prompt, "old burned note", route)
+
+            // 2. Reopen the noted PNG, clear the note to "", and complete via each route.
+            var copiedImages: [NSImage] = []
+            let clipboard = ClipboardService(fileManager: .default,
+                                             cacheDirectory: clipboardDirectory,
+                                             pasteboardWriter: { objects in
+                                                 copiedImages += objects.compactMap { $0 as? NSImage }
+                                                 return true
+                                             })
+            let reopened = try makeWorkflow(root: root,
+                                            fileURL: fileURL,
+                                            clipboardDirectory: clipboardDirectory,
+                                            writeOriginalFile: false,
+                                            clipboardService: clipboard,
+                                            escapeKeyDeletesFile: false,
+                                            presentation: ScreenshotWorkflowController.Presentation(
+                                                rename: { _ in }, note: { _ in }, editor: { _ in }
+                                            ))
+            XCTAssertEqual(reopened.pendingNoteText, "old burned note", route)
+
+            let clearedDone = expectation(description: "cleared \(route)")
+            reopened.onFinish = { clearedDone.fulfill() }
+
+            switch route {
+            case "save":
+                reopened.handleNoteAction(.save(text: ""))
+            case "copyAndSave":
+                reopened.handleNoteAction(.copyAndSave(text: ""))
+            case "copyAndDelete":
+                reopened.handleNoteAction(.copyAndDelete(text: ""))
+            case "noteThenRenameSave":
+                reopened.handleNoteAction(.backToRename(text: ""))
+                reopened.handleRenameAction(.save(newName: fileURL.lastPathComponent))
+            default:
+                XCTFail("Unknown route")
+            }
+            wait(for: [clearedDone], timeout: 2.0)
+
+            if route == "copyAndDelete" {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path), route)
+                let cachedFiles = try FileManager.default.contentsOfDirectory(at: clipboardDirectory, includingPropertiesForKeys: nil)
+                let cachedURL = try XCTUnwrap(cachedFiles.first, route)
+                let cachedData = try Data(contentsOf: cachedURL)
+                let cachedDims = try XCTUnwrap(PNGMetadata.pixelDimensions(ofPNG: cachedData), route)
+                XCTAssertEqual(cachedDims.height, cleanDimensions.height, "Copy+Delete must copy the clean image without burned note")
+                XCTAssertNil(PNGMetadata.extractAll(fromPNG: cachedData).prompt)
+                XCTAssertEqual(copiedImages.first?.size.height ?? 0, 40, accuracy: 1.0)
+            } else {
+                let savedData = try Data(contentsOf: fileURL)
+                let savedDims = try XCTUnwrap(PNGMetadata.pixelDimensions(ofPNG: savedData), route)
+                XCTAssertEqual(savedDims.height, cleanDimensions.height, "Clearing note must remove burned-in footer: \(route)")
+                let meta = PNGMetadata.extractAll(fromPNG: savedData)
+                XCTAssertNil(meta.prompt, "Clearing note must remove Zoomies-Prompt-v1: \(route)")
+                XCTAssertNil(meta.originalPNG, "Clean file needs no redundant Zoomies-OriginalPNG-v1: \(route)")
+                if route == "copyAndSave" {
+                    XCTAssertEqual(copiedImages.first?.size.height ?? 0, 40, accuracy: 1.0)
+                }
+            }
+        }
+    }
+
+    func testClearingNoteOnReopenedAnnotatedScreenshotPreservesEditorState() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let fileURL = root.appendingPathComponent("annotated-noted.png")
+        let clipboardDirectory = root.appendingPathComponent("clipboard", isDirectory: true)
+
+        let basePNG = try TestSupport.solidImagePNGData(width: 80, height: 40, color: .systemBlue)
+        let cleanDims = try XCTUnwrap(PNGMetadata.pixelDimensions(ofPNG: basePNG))
+        let state = EditorCanvasState(
+            baseImagePNG: basePNG,
+            items: [.rect(rect: .init(NSRect(x: 28, y: 28, width: 30, height: 15)),
+                          color: .init(.systemRed), lineWidth: 4)]
+        )
+        let first = try makeWorkflow(root: root, fileURL: fileURL, clipboardDirectory: clipboardDirectory)
+        first.pendingNoteText = "remove me later"
+        let firstDone = expectation(description: "first save")
+        first.onFinish = { firstDone.fulfill() }
+        first.handleEditorCompletion(editedImage: TestSupport.solidImage(width: 80, height: 40, color: .systemGreen),
+                                     action: .saveOnly,
+                                     editorState: state)
+        wait(for: [firstDone], timeout: 2.0)
+
+        let reopened = try makeWorkflow(root: root,
+                                        fileURL: fileURL,
+                                        clipboardDirectory: clipboardDirectory,
+                                        writeOriginalFile: false,
+                                        escapeKeyDeletesFile: false)
+        let clearedDone = expectation(description: "cleared annotated save")
+        reopened.onFinish = { clearedDone.fulfill() }
+        reopened.handleNoteAction(.save(text: ""))
+        wait(for: [clearedDone], timeout: 2.0)
+
+        let savedData = try Data(contentsOf: fileURL)
+        let dims = try XCTUnwrap(PNGMetadata.pixelDimensions(ofPNG: savedData))
+        XCTAssertEqual(dims.height, cleanDims.height)
+        let meta = PNGMetadata.extractAll(fromPNG: savedData)
+        XCTAssertNil(meta.prompt)
+        XCTAssertEqual(meta.editorState?.items, state.items)
+    }
+
+    func testEscapeCloseConfirmationOnReopenedImageGuardsUnsavedEdits() throws {
+        // 1. No unsaved edits -> closes without prompting even when confirmBeforeClosing == true.
+        do {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { TestSupport.removeIfExists(root) }
+            let fileURL = root.appendingPathComponent("plain.png")
+            var prompts = 0
+            let workflow = try makeWorkflow(root: root,
+                                            fileURL: fileURL,
+                                            clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                            escapeKeyDeletesFile: false,
+                                            closeConfirmer: { prompts += 1; return true })
+            var finished = false
+            workflow.onFinish = { finished = true }
+            workflow.handleRenameAction(.close)
+            XCTAssertEqual(prompts, 0, "Closing with no unsaved edits must not prompt")
+            XCTAssertTrue(finished)
+        }
+
+        // 2. Modified note text with confirmBeforeClosing == true -> prompts; rejecting keeps open, confirming closes.
+        do {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { TestSupport.removeIfExists(root) }
+            let fileURL = root.appendingPathComponent("note-edit.png")
+            var prompts = 0
+            var confirm = false
+            let workflow = try makeWorkflow(root: root,
+                                            fileURL: fileURL,
+                                            clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                            escapeKeyDeletesFile: false,
+                                            closeConfirmer: { prompts += 1; return confirm })
+            var finished = false
+            workflow.onFinish = { finished = true }
+            workflow.pendingNoteText = "unsaved note edit"
+
+            workflow.handleNoteAction(.close)
+            XCTAssertEqual(prompts, 1)
+            XCTAssertFalse(finished, "Rejecting close confirmation must keep the workflow open")
+
+            confirm = true
+            workflow.handleNoteAction(.close)
+            XCTAssertEqual(prompts, 2)
+            XCTAssertTrue(finished, "Confirming close must finish the workflow")
+        }
+
+        // 3. Unsaved editor draft after returning from Editor (Shift+Tab) -> prompts on Escape from Note/Rename.
+        do {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { TestSupport.removeIfExists(root) }
+            let fileURL = root.appendingPathComponent("editor-draft.png")
+            var prompts = 0
+            var confirm = false
+            var capturedEditor: EditorWindowController?
+            let presentation = ScreenshotWorkflowController.Presentation(
+                rename: { _ in },
+                note: { _ in },
+                editor: { editor in capturedEditor = editor }
+            )
+            let workflow = try makeWorkflow(root: root,
+                                            fileURL: fileURL,
+                                            clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                            escapeKeyDeletesFile: false,
+                                            closeConfirmer: { prompts += 1; return confirm },
+                                            presentation: presentation)
+            var finished = false
+            workflow.onFinish = { finished = true }
+
+            workflow.handleNoteAction(.goToEditor(text: ""))
+            let editor = try XCTUnwrap(capturedEditor)
+            // Simulate Shift+Tab returning from Editor to Note, storing pendingEditorDraft.
+            editor.onBackToNote?()
+            workflow.handleNoteAction(.backToRename(text: ""))
+
+            workflow.handleRenameAction(.close)
+            XCTAssertEqual(prompts, 1, "Unsaved editor draft must prompt before closing from Rename")
+            XCTAssertFalse(finished)
+
+            confirm = true
+            workflow.handleRenameAction(.close)
+            XCTAssertEqual(prompts, 2)
+            XCTAssertTrue(finished)
+        }
+
+        // 4. confirmBeforeClosing == false -> closes without prompting even with unsaved edits.
+        do {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { TestSupport.removeIfExists(root) }
+            let fileURL = root.appendingPathComponent("no-confirm.png")
+            let settingsStore = SettingsStore(fileManager: .default, fileURL: root.appendingPathComponent("settings.json"))
+            settingsStore.load()
+            settingsStore.update { $0.confirmBeforeClosing = false }
+            var prompts = 0
+            let workflow = try makeWorkflow(root: root,
+                                            fileURL: fileURL,
+                                            clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                            settingsStore: settingsStore,
+                                            escapeKeyDeletesFile: false,
+                                            closeConfirmer: { prompts += 1; return false })
+            var finished = false
+            workflow.onFinish = { finished = true }
+            workflow.pendingNoteText = "unsaved note edit"
+
+            workflow.handleNoteAction(.close)
+            XCTAssertEqual(prompts, 0, "confirmBeforeClosing == false must not prompt")
+            XCTAssertTrue(finished)
+        }
+    }
+
+    func testMultilineAndMarkerNotesPreserveLineBreaksWhenBurned() throws {
+        let multilineNote = "1: first item\n2: second item\n3: third item"
+        let baseImage = TestSupport.solidImage(width: 400, height: 100, color: .systemBlue)
+        let collapsedHeight = try XCTUnwrap(WorkflowNoteRenderer.burn(note: multilineNote, into: baseImage, keepingLineBreaks: false)).size.height
+        let multilineHeight = try XCTUnwrap(WorkflowNoteRenderer.burn(note: multilineNote, into: baseImage, keepingLineBreaks: true)).size.height
+        XCTAssertGreaterThan(multilineHeight, collapsedHeight)
+
+        // Note panel save path
+        do {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { TestSupport.removeIfExists(root) }
+            let fileURL = root.appendingPathComponent("marker-note.png")
+            try TestSupport.writeSolidImagePNG(to: fileURL, width: 400, height: 100, color: .systemBlue)
+            let workflow = try makeWorkflow(root: root,
+                                            fileURL: fileURL,
+                                            clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                            writeOriginalFile: false)
+            let done = expectation(description: "note save finished")
+            workflow.onFinish = { done.fulfill() }
+            workflow.handleNoteAction(.save(text: multilineNote))
+            wait(for: [done], timeout: 2.0)
+
+            let saved = try XCTUnwrap(NSImage(contentsOf: fileURL))
+            XCTAssertEqual(saved.size.height, multilineHeight, accuracy: 1.0)
+            XCTAssertGreaterThan(saved.size.height, collapsedHeight)
+        }
+
+        // Editor completion save path
+        do {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { TestSupport.removeIfExists(root) }
+            let fileURL = root.appendingPathComponent("editor-marker-note.png")
+            try TestSupport.writeSolidImagePNG(to: fileURL, width: 400, height: 100, color: .systemBlue)
+            let workflow = try makeWorkflow(root: root,
+                                            fileURL: fileURL,
+                                            clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                            writeOriginalFile: false)
+            workflow.pendingNoteText = multilineNote
+            let done = expectation(description: "editor save finished")
+            workflow.onFinish = { done.fulfill() }
+            workflow.handleEditorCompletion(editedImage: baseImage, action: .saveOnly)
+            wait(for: [done], timeout: 2.0)
+
+            let saved = try XCTUnwrap(NSImage(contentsOf: fileURL))
+            XCTAssertEqual(saved.size.height, multilineHeight, accuracy: 1.0)
+            XCTAssertGreaterThan(saved.size.height, collapsedHeight)
+        }
+    }
+
+    func testInFlightSaveDisablesNotePanelEditingAndReenablesOnFailure() throws {
+        _ = NSApplication.shared
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let fileURL = root.appendingPathComponent("editing-lock.png")
+        try TestSupport.writeSolidImagePNG(to: fileURL, width: 80, height: 40)
+
+        var presentedNote: ScreenshotNotePanelController?
+        var pendingBackgroundWork: [() -> Void] = []
+        var shouldFailWrite = true
+
+        let settingsStore = SettingsStore(fileManager: .default,
+                                          fileURL: root.appendingPathComponent("settings.json"))
+        settingsStore.load()
+        let backupService = BackupService(fileManager: .default,
+                                          backupsDirectory: root.appendingPathComponent("backups", isDirectory: true))
+        let clipboardService = ClipboardService(fileManager: .default,
+                                                cacheDirectory: root.appendingPathComponent("clipboard", isDirectory: true),
+                                                pasteboardWriter: { _ in true })
+
+        let workflow = ScreenshotWorkflowController(
+            fileURL: fileURL,
+            settingsStore: settingsStore,
+            clipboardService: clipboardService,
+            backupService: backupService,
+            sourceScreen: nil,
+            escapeKeyDeletesFile: false,
+            imageDataWriter: { data, outputURL, originalURL in
+                if shouldFailWrite {
+                    throw NSError(domain: "ScreenshotWorkflowControllerTests", code: 500,
+                                  userInfo: [NSLocalizedDescriptionKey: "Disk full"])
+                }
+                return try WorkflowImagePersistenceLogic.writeEncodedImageData(data, to: outputURL, originalURL: originalURL)
+            },
+            errorPresenter: { _, _ in },
+            presentation: .init(rename: { _ in }, note: { presentedNote = $0 }, editor: { _ in }),
+            runInBackground: { pendingBackgroundWork.append($0) },
+            deliverOnMain: { $0() }
+        )
+
+        workflow.start()
+        workflow.handleRenameAction(.goToNote(newName: fileURL.lastPathComponent))
+        let notePanel = try XCTUnwrap(presentedNote)
+        XCTAssertTrue(notePanel.isEditingEnabled)
+
+        workflow.handleNoteAction(.save(text: "First draft"))
+        XCTAssertFalse(notePanel.isEditingEnabled, "Note panel must lock editing while async save is in flight")
+        let textView = try XCTUnwrap(findTextView(in: notePanel.window?.contentView))
+        XCTAssertFalse(textView.shouldChangeText(in: NSRange(location: 0, length: 0), replacementString: "late edit"))
+
+        // Release failing save -> editing re-enables for retry.
+        XCTAssertEqual(pendingBackgroundWork.count, 1)
+        pendingBackgroundWork.removeFirst()()
+        XCTAssertTrue(notePanel.isEditingEnabled, "Note panel must re-enable editing after a failed save")
+        XCTAssertTrue(textView.shouldChangeText(in: NSRange(location: 0, length: 0), replacementString: "retry"))
+
+        shouldFailWrite = false
+        var finished = false
+        workflow.onFinish = { finished = true }
+        workflow.handleNoteAction(.save(text: "Retry draft"))
+        XCTAssertFalse(notePanel.isEditingEnabled)
+        pendingBackgroundWork.removeFirst()()
+        XCTAssertTrue(finished)
+    }
+
+    func testOversizedEditorStateSaveViaWorkflowFallsBackToEditableNoteOnReopen() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let fileURL = root.appendingPathComponent("oversized-editor-workflow.png")
+        let baseImage = TestSupport.solidImage(width: 100, height: 60, color: .systemBlue)
+        let basePNG = try XCTUnwrap(ImageEncoding.pngData(from: baseImage))
+        try basePNG.write(to: fileURL)
+
+        let pastedTile = try TestSupport.noiseImagePNGData(width: 48, height: 48)
+        let oversizedState = EditorCanvasState(
+            baseImagePNG: basePNG,
+            items: [
+                .image(pngData: pastedTile, rect: .init(NSRect(x: 0, y: 0, width: 48, height: 48))),
+                .image(pngData: pastedTile, rect: .init(NSRect(x: 12, y: 12, width: 48, height: 48)))
+            ]
+        )
+        let stateJSON = try JSONEncoder().encode(oversizedState)
+        var tightLimits = ImageSafetyLimits.runtime
+        tightLimits.maxEditorStateChunkBytes = max(32, stateJSON.count - 10)
+
+        let settingsStore = SettingsStore(fileManager: .default,
+                                          fileURL: root.appendingPathComponent("settings.json"))
+        settingsStore.load()
+        let workflow = ScreenshotWorkflowController(
+            fileURL: fileURL,
+            settingsStore: settingsStore,
+            clipboardService: ClipboardService(cacheDirectory: root.appendingPathComponent("clipboard"), pasteboardWriter: { _ in true }),
+            backupService: BackupService(backupsDirectory: root.appendingPathComponent("backups")),
+            sourceScreen: nil,
+            escapeKeyDeletesFile: false,
+            errorPresenter: { title, msg in XCTFail("Unexpected error: \(title): \(msg)") },
+            presentation: .init(rename: { _ in }, note: { _ in }, editor: { _ in }),
+            safetyLimits: tightLimits,
+            runInBackground: { $0() },
+            deliverOnMain: { $0() }
+        )
+        workflow.pendingNoteText = "Editable even when editor state is huge"
+
+        var finished = false
+        workflow.onFinish = { finished = true }
+        workflow.handleEditorCompletion(editedImage: baseImage, action: .saveOnly, editorState: oversizedState)
+        XCTAssertTrue(finished)
+
+        let savedData = try Data(contentsOf: fileURL)
+        let reopened = WorkflowReopenMetadataLogic.resolve(fileData: savedData, limits: tightLimits)
+        XCTAssertNil(reopened.editorState)
+        XCTAssertEqual(reopened.prompt, "Editable even when editor state is huge")
+        XCTAssertNotNil(reopened.cleanOriginalPNG)
+        XCTAssertNotNil(reopened.image)
+    }
+
+    func testRetryingCopyAndSaveOnReopenedLegacyNotedPNGCopiesNotedImageNotCleanOriginal() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let fileURL = root.appendingPathComponent("legacy-noted.png")
+
+        let cleanImage = TestSupport.solidImage(width: 240, height: 80, color: .systemBlue)
+        let cleanPNG = try XCTUnwrap(ImageEncoding.pngData(from: cleanImage))
+        let initialBurned = try XCTUnwrap(WorkflowNoteRenderer.burn(note: "old note", into: cleanImage, keepingLineBreaks: true))
+        let initialBurnedPNG = try XCTUnwrap(ImageEncoding.pngData(from: initialBurned))
+        let legacyPNG = try XCTUnwrap(PNGMetadata.embed(intoPNG: initialBurnedPNG, originalPNG: cleanPNG, prompt: "old note"))
+        try legacyPNG.write(to: fileURL)
+
+        var pasteboardAttempts = 0
+        var lastCopiedImage: NSImage?
+        let clipboard = ClipboardService(
+            cacheDirectory: root.appendingPathComponent("clipboard"),
+            pasteboardWriter: { objects in
+                pasteboardAttempts += 1
+                lastCopiedImage = objects.compactMap { $0 as? NSImage }.first
+                return pasteboardAttempts >= 2
+            }
+        )
+
+        var errors: [String] = []
+        let workflow = try makeWorkflow(
+            root: root,
+            fileURL: fileURL,
+            clipboardDirectory: root.appendingPathComponent("clipboard"),
+            writeOriginalFile: false,
+            clipboardService: clipboard,
+            escapeKeyDeletesFile: false,
+            errorPresenter: { title, _ in errors.append(title) }
+        )
+
+        var finishes = 0
+        workflow.onFinish = { finishes += 1 }
+
+        // First Copy+Save writes the updated noted PNG, then pasteboard fails.
+        workflow.handleNoteAction(.copyAndSave(text: "updated note for retry"))
+        XCTAssertEqual(pasteboardAttempts, 1)
+        XCTAssertEqual(errors, ["Copy failed"])
+        XCTAssertEqual(finishes, 0)
+
+        let savedOnDisk = try XCTUnwrap(NSImage(contentsOf: fileURL))
+        XCTAssertGreaterThan(savedOnDisk.size.height, cleanImage.size.height,
+                             "Saved file on disk must have the burned note strip")
+
+        // Second Copy+Save retries with the same note (skipping re-burn); clipboard must receive the NOTED image!
+        lastCopiedImage = nil
+        workflow.handleNoteAction(.copyAndSave(text: "updated note for retry"))
+        XCTAssertEqual(pasteboardAttempts, 2)
+        XCTAssertEqual(finishes, 1)
+
+        let copiedImage = try XCTUnwrap(lastCopiedImage)
+        XCTAssertEqual(copiedImage.size.height, savedOnDisk.size.height, accuracy: 1.0,
+                       "Retried Copy+Save must copy the noted image, not the clean un-noted original")
+        XCTAssertGreaterThan(copiedImage.size.height, cleanImage.size.height)
+    }
+
+    // MARK: - Round 2 Regression Tests
+
+    func testInitialPersistenceInterveningFileAdoptsClaimedURLAndPreservesPendingRename() throws {
+        // (a) No user rename: initial persistence writes shot_2.png because an intervening file
+        // appeared at shot.png. Workflow must adopt shot_2.png without touching shot.png.
+        do {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { TestSupport.removeIfExists(root) }
+            let predictedURL = root.appendingPathComponent("shot.png")
+            let claimedURL = root.appendingPathComponent("shot_2.png")
+            let initialImage = TestSupport.solidImage(width: 80, height: 40, color: .systemBlue)
+            let persistence = Task<ScreenshotService.PersistedCapture, Error> {
+                try Data("unrelated file".utf8).write(to: predictedURL, options: .atomic)
+                try TestSupport.writeSolidImagePNG(to: claimedURL, width: 80, height: 40, color: .systemBlue)
+                return .init(url: claimedURL)
+            }
+            let workflow = try makeWorkflow(root: root,
+                                            fileURL: predictedURL,
+                                            clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                            initialImage: initialImage,
+                                            initialFilePersistence: persistence,
+                                            initialScreenshotCounter: 1,
+                                            writeOriginalFile: false)
+            let done = expectation(description: "save adopted claimed URL")
+            workflow.onFinish = { done.fulfill() }
+            workflow.handleRenameAction(.save(newName: "shot.png"))
+            wait(for: [done], timeout: 2.0)
+
+            XCTAssertEqual(try Data(contentsOf: predictedURL), Data("unrelated file".utf8),
+                           "Intervening file at predicted URL must remain untouched")
+            XCTAssertTrue(PNGMetadata.isPNG(try Data(contentsOf: claimedURL)))
+        }
+
+        // (b) User typed a rename before initial persistence finished -> moves claimedURL to renamed target.
+        do {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { TestSupport.removeIfExists(root) }
+            let predictedURL = root.appendingPathComponent("shot.png")
+            let claimedURL = root.appendingPathComponent("shot_2.png")
+            let initialImage = TestSupport.solidImage(width: 80, height: 40, color: .systemBlue)
+            let persistence = Task<ScreenshotService.PersistedCapture, Error> {
+                try await Task.sleep(nanoseconds: 50_000_000)
+                try Data("unrelated file".utf8).write(to: predictedURL, options: .atomic)
+                try TestSupport.writeSolidImagePNG(to: claimedURL, width: 80, height: 40, color: .systemBlue)
+                return .init(url: claimedURL)
+            }
+            let workflow = try makeWorkflow(root: root,
+                                            fileURL: predictedURL,
+                                            clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                            initialImage: initialImage,
+                                            initialFilePersistence: persistence,
+                                            initialScreenshotCounter: 1,
+                                            writeOriginalFile: false)
+            let done = expectation(description: "pending rename applied")
+            workflow.onFinish = { done.fulfill() }
+            workflow.handleRenameAction(.save(newName: "custom-name"))
+            wait(for: [done], timeout: 2.0)
+
+            let renamedURL = root.appendingPathComponent("custom-name.png")
+            XCTAssertEqual(try Data(contentsOf: predictedURL), Data("unrelated file".utf8))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: claimedURL.path))
+            XCTAssertTrue(PNGMetadata.isPNG(try Data(contentsOf: renamedURL)))
+        }
+    }
+
+    func testRetryInitialCaptureDoesNotOverwriteInterveningFileAndDeleteDoesNotTouchIt() throws {
+        // (a) Failed initial capture retry must use exclusive unique write.
+        do {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { TestSupport.removeIfExists(root) }
+            let fileURL = root.appendingPathComponent("pending.png")
+            let initialImage = TestSupport.solidImage(width: 80, height: 40, color: .systemBlue)
+            let failedPersistence = Task<ScreenshotService.PersistedCapture, Error> {
+                throw NSError(domain: "ZoomiesTests", code: 10, userInfo: [NSLocalizedDescriptionKey: "disk error"])
+            }
+            let errorShown = expectation(description: "initial error shown")
+            let workflow = try makeWorkflow(root: root,
+                                            fileURL: fileURL,
+                                            clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                            initialImage: initialImage,
+                                            initialFilePersistence: failedPersistence,
+                                            initialScreenshotCounter: 3,
+                                            writeOriginalFile: false,
+                                            errorPresenter: { _, _ in errorShown.fulfill() })
+            workflow.handleRenameAction(.save(newName: fileURL.lastPathComponent))
+            wait(for: [errorShown], timeout: 2.0)
+
+            // An unrelated file appears at pending.png before retry.
+            try Data("unrelated intervening".utf8).write(to: fileURL, options: .atomic)
+
+            let finished = expectation(description: "retry succeeded")
+            workflow.onFinish = { finished.fulfill() }
+            workflow.handleRenameAction(.save(newName: fileURL.lastPathComponent))
+            wait(for: [finished], timeout: 2.0)
+
+            XCTAssertEqual(try Data(contentsOf: fileURL), Data("unrelated intervening".utf8),
+                           "Retry must never overwrite an intervening file")
+            let siblingURL = root.appendingPathComponent("pending_2.png")
+            XCTAssertTrue(PNGMetadata.isPNG(try Data(contentsOf: siblingURL)))
+        }
+
+        // (b) Delete on a never-written initial capture must NOT overwrite or delete an intervening file.
+        do {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { TestSupport.removeIfExists(root) }
+            let fileURL = root.appendingPathComponent("never-written.png")
+            let initialImage = TestSupport.solidImage(width: 80, height: 40, color: .systemBlue)
+            let failedPersistence = Task<ScreenshotService.PersistedCapture, Error> {
+                throw NSError(domain: "ZoomiesTests", code: 11, userInfo: [NSLocalizedDescriptionKey: "disk error"])
+            }
+            let errorShown = expectation(description: "initial error shown")
+            let workflow = try makeWorkflow(root: root,
+                                            fileURL: fileURL,
+                                            clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                            initialImage: initialImage,
+                                            initialFilePersistence: failedPersistence,
+                                            initialScreenshotCounter: 4,
+                                            writeOriginalFile: false,
+                                            errorPresenter: { _, _ in errorShown.fulfill() })
+            workflow.handleRenameAction(.save(newName: fileURL.lastPathComponent))
+            wait(for: [errorShown], timeout: 2.0)
+
+            // An unrelated file appears at never-written.png before Delete.
+            try Data("precious unrelated file".utf8).write(to: fileURL, options: .atomic)
+
+            let deleted = expectation(description: "delete completed")
+            workflow.onFinish = { deleted.fulfill() }
+            workflow.handleRenameAction(.delete)
+            wait(for: [deleted], timeout: 2.0)
+
+            XCTAssertEqual(try Data(contentsOf: fileURL), Data("precious unrelated file".utf8),
+                           "Deleting a never-written initial capture must never overwrite or delete an intervening file")
+        }
+    }
+
+    func testCloseAfterConvertedSaveDoesNotDeleteUnrelatedFileAtOldJPEGPath() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+
+        let originalJPG = root.appendingPathComponent("photo.jpg")
+        let originalBytes = try TestSupport.solidImageJPEGData(width: 60, height: 40, color: .systemBlue)
+        try originalBytes.write(to: originalJPG)
+
+        let backup = BackupService(backupsDirectory: root.appendingPathComponent("backups"))
+        let clipboard = ClipboardService(cacheDirectory: root.appendingPathComponent("clipboard"),
+                                         pasteboardWriter: { _ in false })
+        var errors: [String] = []
+        let workflow = try makeWorkflow(root: root,
+                                        fileURL: originalJPG,
+                                        clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                        writeOriginalFile: false,
+                                        clipboardService: clipboard,
+                                        customBackupService: backup,
+                                        escapeKeyDeletesFile: false,
+                                        errorPresenter: { title, _ in errors.append(title) })
+        var finishes = 0
+        workflow.onFinish = { finishes += 1 }
+
+        // Copy+Save converts photo.jpg -> photo.png (removing photo.jpg), then clipboard fails.
+        workflow.handleNoteAction(.copyAndSave(text: "temp note"))
+        XCTAssertEqual(errors, ["Copy failed"])
+        XCTAssertEqual(finishes, 0)
+        let convertedPNG = root.appendingPathComponent("photo.png")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: convertedPNG.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: originalJPG.path))
+
+        // An unrelated file appears at the old photo.jpg path before the user closes.
+        let unrelatedBytes = Data("unrelated new photo.jpg".utf8)
+        try unrelatedBytes.write(to: originalJPG, options: .atomic)
+
+        workflow.handleNoteAction(.close)
+        XCTAssertEqual(finishes, 1)
+        XCTAssertEqual(try Data(contentsOf: originalJPG), unrelatedBytes,
+                       "Backup restore must NEVER delete or overwrite an unrelated file at the old .jpg path")
+        let restoredSibling = root.appendingPathComponent("photo_2.jpg")
+        XCTAssertEqual(try Data(contentsOf: restoredSibling), originalBytes,
+                       "Backup should be restored exclusively to a sibling filename when original path is occupied")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: convertedPNG.path),
+                       "Converted PNG should be removed once backup restoration succeeds")
+    }
+
+    func testCopyAndDeleteRetryRepublishesWhenNoteOrEditorOrPasteboardChanges() throws {
+        // (a) Editing note between failed delete and retry copies the NEW note version.
+        do {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { TestSupport.removeIfExists(root) }
+            let fileURL = root.appendingPathComponent("note-retry.png")
+            try TestSupport.writeSolidImagePNG(to: fileURL, width: 120, height: 60, color: .systemBlue)
+
+            let originalBytes = try Data(contentsOf: fileURL)
+            var failsDelete = true
+            var publishedURLs: [URL] = []
+            let clipboard = ClipboardService(cacheDirectory: root.appendingPathComponent("clipboard"),
+                                             pasteboardWriter: { objects in
+                                                 if let url = objects.first as? URL {
+                                                     publishedURLs.append(url)
+                                                 }
+                                                 return true
+                                             })
+            let workflow = try makeWorkflow(root: root,
+                                            fileURL: fileURL,
+                                            clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                            writeOriginalFile: false,
+                                            clipboardService: clipboard,
+                                            removeFile: { url in
+                                                if failsDelete {
+                                                    throw NSError(domain: "ZoomiesTests", code: 1)
+                                                }
+                                                try FileManager.default.removeItem(at: url)
+                                            })
+            var finishes = 0
+            workflow.onFinish = { finishes += 1 }
+
+            workflow.handleNoteAction(.copyAndDelete(text: "first note"))
+            XCTAssertEqual(finishes, 0)
+            XCTAssertEqual(publishedURLs.count, 1)
+            XCTAssertEqual(try Data(contentsOf: fileURL), originalBytes)
+            XCTAssertEqual(PNGMetadata.extract(fromPNG: try Data(contentsOf: publishedURLs[0]))?.prompt, "first note")
+
+            // Edit note before retrying Copy+Delete.
+            failsDelete = false
+            workflow.handleNoteAction(.copyAndDelete(text: "updated second note"))
+            XCTAssertEqual(finishes, 1)
+            XCTAssertEqual(publishedURLs.count, 2, "Editing note must invalidate cached Copy+Delete copy and publish updated version")
+            XCTAssertEqual(PNGMetadata.extract(fromPNG: try Data(contentsOf: try XCTUnwrap(publishedURLs.last)))?.prompt,
+                           "updated second note")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+        }
+
+        // (b) Editing drawing in Editor between failed delete and retry copies the NEW drawing.
+        do {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { TestSupport.removeIfExists(root) }
+            let fileURL = root.appendingPathComponent("editor-retry.png")
+            var failsDelete = true
+            var copiedSizes: [NSSize] = []
+            let clipboard = ClipboardService(cacheDirectory: root.appendingPathComponent("clipboard"),
+                                             pasteboardWriter: { objects in
+                                                 if let img = objects.compactMap({ $0 as? NSImage }).first {
+                                                     copiedSizes.append(img.size)
+                                                 }
+                                                 return true
+                                             })
+            let workflow = try makeWorkflow(root: root,
+                                            fileURL: fileURL,
+                                            clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                            clipboardService: clipboard,
+                                            removeFile: { url in
+                                                if failsDelete {
+                                                    throw NSError(domain: "ZoomiesTests", code: 2)
+                                                }
+                                                try FileManager.default.removeItem(at: url)
+                                            })
+            var finishes = 0
+            workflow.onFinish = { finishes += 1 }
+
+            workflow.handleEditorCompletion(editedImage: TestSupport.solidImage(width: 100, height: 50, color: .systemRed),
+                                            action: .copyAndDelete)
+            XCTAssertEqual(finishes, 0)
+            XCTAssertEqual(copiedSizes.count, 1)
+
+            failsDelete = false
+            workflow.handleEditorCompletion(editedImage: TestSupport.solidImage(width: 220, height: 110, color: .systemGreen),
+                                            action: .copyAndDelete)
+            XCTAssertEqual(finishes, 1)
+            XCTAssertEqual(copiedSizes.count, 2)
+            XCTAssertEqual(copiedSizes.last?.width ?? 0, 220, accuracy: 1.0)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+        }
+
+        // (c) External clipboard change between failed delete and retry re-publishes cached item before deleting.
+        do {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { TestSupport.removeIfExists(root) }
+            let fileURL = root.appendingPathComponent("pb-retry.png")
+            var changeCount = 5
+            var acceptsCopy = true
+            var failsDelete = true
+            var pasteboardWrites = 0
+            let clipboard = ClipboardService(cacheDirectory: root.appendingPathComponent("clipboard"),
+                                             pasteboardWriter: { _ in
+                                                 guard acceptsCopy else { return false }
+                                                 changeCount += 1
+                                                 pasteboardWrites += 1
+                                                 return true
+                                             },
+                                             pasteboardChangeCount: { changeCount })
+            let workflow = try makeWorkflow(root: root,
+                                            fileURL: fileURL,
+                                            clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                            clipboardService: clipboard,
+                                            removeFile: { url in
+                                                if failsDelete {
+                                                    throw NSError(domain: "ZoomiesTests", code: 3)
+                                                }
+                                                try FileManager.default.removeItem(at: url)
+                                            })
+            var finishes = 0
+            workflow.onFinish = { finishes += 1 }
+
+            workflow.handleRenameAction(.copyAndDelete(newName: fileURL.lastPathComponent))
+            XCTAssertEqual(pasteboardWrites, 1)
+            XCTAssertEqual(finishes, 0)
+
+            // User copies something else in another app.
+            changeCount += 1
+
+            // If re-publishing fails, source must NOT be deleted.
+            failsDelete = false
+            acceptsCopy = false
+            workflow.handleRenameAction(.copyAndDelete(newName: fileURL.lastPathComponent))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+            XCTAssertEqual(finishes, 0)
+
+            // When re-publishing succeeds, clipboard gets our screenshot again and source is deleted.
+            acceptsCopy = true
+            workflow.handleRenameAction(.copyAndDelete(newName: fileURL.lastPathComponent))
+            XCTAssertEqual(pasteboardWrites, 2, "Must re-publish cached screenshot when pasteboard changed before retry")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+            XCTAssertEqual(finishes, 1)
+        }
+    }
+
+    func testFreshCaptureNoteEditAndClearAfterFailedCopyAndSaveUsesCleanBase() throws {
+        // Run both edit and clear scenarios on fresh capture after initial persistence clears initialImage.
+        for clearNote in [false, true] {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { TestSupport.removeIfExists(root) }
+            let fileURL = root.appendingPathComponent("fresh-\(clearNote ? "clear" : "edit").png")
+            let cleanImage = TestSupport.solidImage(width: 120, height: 60, color: .systemBlue)
+            let cleanPNG = try XCTUnwrap(ImageEncoding.pngData(from: cleanImage))
+            let cleanDims = try XCTUnwrap(PNGMetadata.pixelDimensions(ofPNG: cleanPNG))
+            let persistence = Task<ScreenshotService.PersistedCapture, Error> {
+                try cleanPNG.write(to: fileURL, options: .atomic)
+                return .init(url: fileURL)
+            }
+            var acceptsCopy = false
+            let clipboard = ClipboardService(cacheDirectory: root.appendingPathComponent("clipboard"),
+                                             pasteboardWriter: { _ in acceptsCopy })
+            let copyFailed = expectation(description: "copy failed \(clearNote)")
+            let workflow = try makeWorkflow(root: root,
+                                            fileURL: fileURL,
+                                            clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                            initialImage: cleanImage,
+                                            initialFilePersistence: persistence,
+                                            initialScreenshotCounter: 1,
+                                            writeOriginalFile: false,
+                                            clipboardService: clipboard,
+                                            errorPresenter: { title, _ in
+                                                if title == "Copy failed" { copyFailed.fulfill() }
+                                            })
+            let finished = expectation(description: "finished \(clearNote)")
+            workflow.onFinish = { finished.fulfill() }
+
+            // First Copy+Save reconciles initial persistence (clearing initialImage), burns "first", then fails clipboard.
+            workflow.handleNoteAction(.copyAndSave(text: "first"))
+            wait(for: [copyFailed], timeout: 2.0)
+            let firstBurnedDims = try XCTUnwrap(PNGMetadata.pixelDimensions(ofPNG: try Data(contentsOf: fileURL)))
+            XCTAssertGreaterThan(firstBurnedDims.height, cleanDims.height)
+
+            // Retry with edited note or cleared note.
+            acceptsCopy = true
+            workflow.handleNoteAction(.copyAndSave(text: clearNote ? "" : "other"))
+            wait(for: [finished], timeout: 2.0)
+
+            let finalData = try Data(contentsOf: fileURL)
+            let finalDims = try XCTUnwrap(PNGMetadata.pixelDimensions(ofPNG: finalData))
+            if clearNote {
+                XCTAssertEqual(finalDims.height, cleanDims.height,
+                               "Clearing note after failed Copy+Save on fresh capture must remove note strip")
+                XCTAssertNil(PNGMetadata.extractAll(fromPNG: finalData).prompt)
+            } else {
+                XCTAssertEqual(finalDims.height, firstBurnedDims.height,
+                               "Editing note after failed Copy+Save on fresh capture must burn only ONE strip")
+                let extracted = try XCTUnwrap(PNGMetadata.extract(fromPNG: finalData))
+                XCTAssertEqual(extracted.prompt, "other")
+                XCTAssertEqual(try XCTUnwrap(PNGMetadata.pixelDimensions(ofPNG: extracted.originalPNG)).height,
+                               cleanDims.height)
+            }
+        }
+
+        // Also verify reopened JPEG converted to PNG after failed Copy+Save uses clean base on edit & clear.
+        for clearNote in [false, true] {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { TestSupport.removeIfExists(root) }
+            let jpgURL = root.appendingPathComponent("reopen-jpg-\(clearNote ? "clear" : "edit").jpg")
+            let pngURL = root.appendingPathComponent("reopen-jpg-\(clearNote ? "clear" : "edit").png")
+            let jpgData = try TestSupport.solidImageJPEGData(width: 120, height: 60, color: .systemBlue)
+            let cleanJPGHeight = try XCTUnwrap(NSBitmapImageRep(data: jpgData)).pixelsHigh
+            try jpgData.write(to: jpgURL)
+            var acceptsCopy = false
+            let clipboard = ClipboardService(cacheDirectory: root.appendingPathComponent("clipboard"),
+                                             pasteboardWriter: { _ in acceptsCopy })
+            let workflow = try makeWorkflow(root: root,
+                                            fileURL: jpgURL,
+                                            clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                            writeOriginalFile: false,
+                                            clipboardService: clipboard,
+                                            escapeKeyDeletesFile: false)
+            var finishes = 0
+            workflow.onFinish = { finishes += 1 }
+
+            workflow.handleNoteAction(.copyAndSave(text: "first"))
+            XCTAssertEqual(finishes, 0)
+            let firstBurnedDims = try XCTUnwrap(PNGMetadata.pixelDimensions(ofPNG: try Data(contentsOf: pngURL)))
+            XCTAssertGreaterThan(firstBurnedDims.height, cleanJPGHeight)
+
+            acceptsCopy = true
+            workflow.handleNoteAction(.copyAndSave(text: clearNote ? "" : "other"))
+            XCTAssertEqual(finishes, 1)
+
+            let finalData = try Data(contentsOf: pngURL)
+            let finalDims = try XCTUnwrap(PNGMetadata.pixelDimensions(ofPNG: finalData))
+            if clearNote {
+                XCTAssertEqual(finalDims.height, cleanJPGHeight,
+                               "Clearing note after failed JPEG->PNG Copy+Save must remove note strip")
+                XCTAssertNil(PNGMetadata.extractAll(fromPNG: finalData).prompt)
+            } else {
+                XCTAssertEqual(finalDims.height, firstBurnedDims.height,
+                               "Editing note after failed JPEG->PNG Copy+Save must burn only ONE strip")
+                XCTAssertEqual(PNGMetadata.extract(fromPNG: finalData)?.prompt, "other")
+            }
+        }
+    }
+
+    func testFailedEditorDeleteAndClosePreserveUnsavedAnnotations() throws {
+        _ = NSApplication.shared
+
+        // (a) Failed Delete from Editor preserves unsaved annotations when editor reopens.
+        do {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { TestSupport.removeIfExists(root) }
+            let fileURL = root.appendingPathComponent("editor-delete-fail.png")
+            var presentedEditors: [EditorWindowController] = []
+            let reopened = expectation(description: "editor reopened after delete failure")
+            let workflow = try makeWorkflow(root: root,
+                                            fileURL: fileURL,
+                                            clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                            escapeKeyDeletesFile: true,
+                                            removeFile: { _ in
+                                                throw NSError(domain: "ZoomiesTests", code: 99,
+                                                              userInfo: [NSLocalizedDescriptionKey: "Cannot delete"])
+                                            },
+                                            deleteConfirmer: { true },
+                                            presentation: .init(rename: { _ in }, note: { _ in }, editor: { editor in
+                                                presentedEditors.append(editor)
+                                                if presentedEditors.count == 2 {
+                                                    reopened.fulfill()
+                                                }
+                                            }))
+            defer { workflow.cancel() }
+
+            workflow.handleNoteAction(.goToEditor(text: ""))
+            let firstEditor = try XCTUnwrap(presentedEditors.first)
+            let canvas = try XCTUnwrap(findEditorCanvas(in: firstEditor.window?.contentView))
+            let start = NSPoint(x: canvas.baseImageBounds.minX + 10, y: canvas.baseImageBounds.minY + 10)
+            let end = NSPoint(x: canvas.baseImageBounds.minX + 50, y: canvas.baseImageBounds.minY + 25)
+            drawStrokeOnEditorCanvas(canvas, from: start, to: end)
+            XCTAssertEqual(firstEditor.currentEditableState()?.items.count, 1)
+
+            // Trigger red close button (which fires deleteOnly when escapeKeyDeletesFile == true).
+            firstEditor.window?.close()
+            wait(for: [reopened], timeout: 2.0)
+
+            let reopenedEditor = try XCTUnwrap(presentedEditors.last)
+            XCTAssertEqual(reopenedEditor.currentEditableState()?.items.count, 1,
+                           "Failed delete from editor must preserve all unsaved annotations")
+        }
+
+        // (b) Failed Close/backup-restore from Editor preserves unsaved annotations when editor reopens.
+        do {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { TestSupport.removeIfExists(root) }
+            let fileURL = root.appendingPathComponent("editor-close-fail.png")
+            let backup = BackupService(backupsDirectory: root.appendingPathComponent("backups"))
+            var acceptsCopy = false
+            let clipboard = ClipboardService(cacheDirectory: root.appendingPathComponent("clipboard"),
+                                             pasteboardWriter: { _ in acceptsCopy })
+            var presentedEditors: [EditorWindowController] = []
+            let reopenedAfterCloseFailure = expectation(description: "editor reopened after restore failure")
+            let workflow = try makeWorkflow(root: root,
+                                            fileURL: fileURL,
+                                            clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                            clipboardService: clipboard,
+                                            customBackupService: backup,
+                                            escapeKeyDeletesFile: false,
+                                            closeConfirmer: { true },
+                                            presentation: .init(rename: { _ in }, note: { _ in }, editor: { editor in
+                                                presentedEditors.append(editor)
+                                                if presentedEditors.count == 2 {
+                                                    reopenedAfterCloseFailure.fulfill()
+                                                }
+                                            }))
+            defer { workflow.cancel() }
+
+            // Create a backup via a Note Copy+Save whose clipboard fails.
+            workflow.handleNoteAction(.copyAndSave(text: "backup seed"))
+            acceptsCopy = true
+
+            // Open Editor and draw a stroke.
+            workflow.handleNoteAction(.goToEditor(text: "backup seed"))
+            let firstEditor = try XCTUnwrap(presentedEditors.first)
+            let canvas = try XCTUnwrap(findEditorCanvas(in: firstEditor.window?.contentView))
+            let start = NSPoint(x: canvas.baseImageBounds.minX + 10, y: canvas.baseImageBounds.minY + 10)
+            let end = NSPoint(x: canvas.baseImageBounds.minX + 50, y: canvas.baseImageBounds.minY + 25)
+            drawStrokeOnEditorCanvas(canvas, from: start, to: end)
+            XCTAssertEqual(firstEditor.currentEditableState()?.items.count, 1)
+
+            // Replace the backup file with a directory so Data(contentsOf: backupURL) throws during restore.
+            let backupURL = backup.backupURL(forOriginalURL: fileURL)
+            try FileManager.default.removeItem(at: backupURL)
+            try FileManager.default.createDirectory(at: backupURL, withIntermediateDirectories: true)
+
+            // Close editor -> restore fails -> editor must reopen with the stroke still intact!
+            firstEditor.window?.close()
+            wait(for: [reopenedAfterCloseFailure], timeout: 2.0)
+
+            let reopenedEditor = try XCTUnwrap(presentedEditors.last)
+            XCTAssertEqual(reopenedEditor.currentEditableState()?.items.count, 1,
+                           "Failed close/backup-restore from editor must preserve all unsaved annotations")
+        }
+    }
+
+    func testConversionWarnsWhenOldFileCannotBeRemovedWhileKeepingNewFile() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let originalJPG = root.appendingPathComponent("locked-photo.jpg")
+        try TestSupport.solidImageJPEGData(width: 80, height: 40, color: .systemBlue).write(to: originalJPG)
+
+        var warnings: [(title: String, message: String)] = []
+        let settingsStore = SettingsStore(fileManager: .default, fileURL: root.appendingPathComponent("settings.json"))
+        settingsStore.load()
+        let workflow = ScreenshotWorkflowController(
+            fileURL: originalJPG,
+            settingsStore: settingsStore,
+            clipboardService: ClipboardService(cacheDirectory: root.appendingPathComponent("clipboard"), pasteboardWriter: { _ in true }),
+            backupService: BackupService(backupsDirectory: root.appendingPathComponent("backups")),
+            sourceScreen: nil,
+            escapeKeyDeletesFile: false,
+            detailedImageDataWriter: { data, outputURL, originalURL in
+                try WorkflowImagePersistenceLogic.writeEncodedImageDataWithDetails(
+                    data,
+                    to: outputURL,
+                    originalURL: originalURL,
+                    removeOriginal: { _ in
+                        throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError,
+                                      userInfo: [NSLocalizedDescriptionKey: "File is locked"])
+                    }
+                )
+            },
+            errorPresenter: { title, msg in warnings.append((title, msg)) },
+            runInBackground: { $0() },
+            deliverOnMain: { $0() }
+        )
+
+        var finishes = 0
+        workflow.onFinish = { finishes += 1 }
+        workflow.handleNoteAction(.save(text: "converted with locked original"))
+
+        let convertedPNG = root.appendingPathComponent("locked-photo.png")
+        XCTAssertEqual(finishes, 1, "Conversion warning must be non-fatal and keep newly saved file")
+        XCTAssertTrue(PNGMetadata.isPNG(try Data(contentsOf: convertedPNG)))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: originalJPG.path))
+        XCTAssertEqual(warnings.count, 1)
+        XCTAssertEqual(warnings[0].title, "Couldn't remove original file")
+        XCTAssertTrue(warnings[0].message.contains("locked-photo.png"))
+        XCTAssertTrue(warnings[0].message.contains("locked-photo.jpg"))
+    }
+
+    private func findEditorCanvas(in view: NSView?) -> EditorCanvasView? {
+        guard let view else { return nil }
+        if let canvas = view as? EditorCanvasView { return canvas }
+        for child in view.subviews {
+            if let match = findEditorCanvas(in: child) { return match }
+        }
+        return nil
+    }
+
+    private func drawStrokeOnEditorCanvas(_ canvas: EditorCanvasView, from start: NSPoint, to end: NSPoint) {
+        let down = NSEvent.mouseEvent(with: .leftMouseDown,
+                                      location: canvas.convert(start, to: nil),
+                                      modifierFlags: [],
+                                      timestamp: 0,
+                                      windowNumber: canvas.window?.windowNumber ?? 0,
+                                      context: nil,
+                                      eventNumber: 1,
+                                      clickCount: 1,
+                                      pressure: 1)!
+        let drag = NSEvent.mouseEvent(with: .leftMouseDragged,
+                                      location: canvas.convert(end, to: nil),
+                                      modifierFlags: [],
+                                      timestamp: 0,
+                                      windowNumber: canvas.window?.windowNumber ?? 0,
+                                      context: nil,
+                                      eventNumber: 2,
+                                      clickCount: 1,
+                                      pressure: 1)!
+        let up = NSEvent.mouseEvent(with: .leftMouseUp,
+                                    location: canvas.convert(end, to: nil),
+                                    modifierFlags: [],
+                                    timestamp: 0,
+                                    windowNumber: canvas.window?.windowNumber ?? 0,
+                                    context: nil,
+                                    eventNumber: 3,
+                                    clickCount: 1,
+                                    pressure: 1)!
+        canvas.mouseDown(with: down)
+        canvas.mouseDragged(with: drag)
+        canvas.mouseUp(with: up)
+    }
+
+    private func findTextView(in view: NSView?) -> NSTextView? {
+        guard let view else { return nil }
+        if let textView = view as? NSTextView { return textView }
+        for child in view.subviews {
+            if let match = findTextView(in: child) { return match }
+        }
+        return nil
+    }
+
+    func testDeferredRenameFailureKeepsRequestedNameUntilCorrected() throws {
+        _ = NSApplication.shared
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let fileURL = root.appendingPathComponent("capture.png")
+        let initialImage = TestSupport.solidImage(width: 80, height: 40, color: .systemBlue)
+        let persistence = Task<ScreenshotService.PersistedCapture, Error> {
+            try TestSupport.writeSolidImagePNG(to: fileURL, width: 80, height: 40)
+            return .init(url: fileURL)
+        }
+        var errors: [String] = []
+        var finishes = 0
+        let firstFailure = expectation(description: "deferred rename failed")
+        let workflow = try makeWorkflow(
+            root: root, fileURL: fileURL, clipboardDirectory: root.appendingPathComponent("clipboard"),
+            initialImage: initialImage, initialFilePersistence: persistence, initialScreenshotCounter: 1,
+            writeOriginalFile: false,
+            errorPresenter: { title, _ in
+                errors.append(title)
+                if errors.count == 1 { firstFailure.fulfill() }
+            },
+            presentation: .init(rename: { _ in }, note: { _ in }, editor: { _ in })
+        )
+        workflow.onFinish = { finishes += 1 }
+
+        workflow.handleRenameAction(.goToNote(newName: String(repeating: "a", count: 300)))
+        workflow.handleNoteAction(.save(text: "Keep this note"))
+        wait(for: [firstFailure], timeout: 2)
+
+        workflow.handleNoteAction(.save(text: "Keep this note"))
+        XCTAssertEqual(errors, ["Rename failed", "Rename failed"])
+        XCTAssertEqual(finishes, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path))
+
+        workflow.handleNoteAction(.backToRename(text: "Keep this note"))
+        workflow.handleRenameAction(.save(newName: "corrected"))
+        XCTAssertEqual(finishes, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+        let saved = try Data(contentsOf: root.appendingPathComponent("corrected.png"))
+        XCTAssertEqual(PNGMetadata.extract(fromPNG: saved)?.prompt, "Keep this note")
+    }
+
+    func testCopyAndDeleteKeepsReplacementInstalledDuringClipboardPublish() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let fileURL = root.appendingPathComponent("shot.png")
+        let cache = root.appendingPathComponent("clipboard")
+        let replacement = Data("replaced screenshot".utf8)
+        var publications = 0
+        let clipboard = ClipboardService(cacheDirectory: cache, pasteboardWriter: { _ in
+            publications += 1
+            do {
+                try replacement.write(to: fileURL, options: .atomic)
+                return true
+            } catch {
+                XCTFail("Couldn't replace the test source: \(error)")
+                return false
+            }
+        })
+        var errors: [String] = []
+        var finishes = 0
+        let workflow = try makeWorkflow(root: root, fileURL: fileURL, clipboardDirectory: cache,
+                                        clipboardService: clipboard,
+                                        errorPresenter: { title, _ in errors.append(title) })
+        workflow.onFinish = { finishes += 1 }
+
+        let action = RenamePanelAction.copyAndDelete(newName: fileURL.lastPathComponent)
+        workflow.handleRenameAction(action)
+        workflow.handleRenameAction(action)
+
+        XCTAssertEqual(try Data(contentsOf: fileURL), replacement)
+        XCTAssertEqual(publications, 1)
+        XCTAssertEqual(errors, ["Couldn't delete screenshot", "Copy failed"])
+        XCTAssertEqual(finishes, 0)
+    }
+
+    func testCloseAfterFailedCopyAndSavePreservesReplacementAtEditedPath() throws {
+        for ext in ["jpg", "png"] {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { TestSupport.removeIfExists(root) }
+            let original = root.appendingPathComponent("photo.\(ext)")
+            let edited = root.appendingPathComponent("photo.png")
+            if ext == "jpg" {
+                try TestSupport.solidImageJPEGData(width: 60, height: 40, color: .systemBlue).write(to: original)
+            } else {
+                try TestSupport.writeSolidImagePNG(to: original, width: 60, height: 40, color: .systemBlue)
+            }
+            let originalBytes = try Data(contentsOf: original)
+            let replacement = Data("unrelated replacement".utf8)
+            let cache = root.appendingPathComponent("clipboard")
+            let clipboard = ClipboardService(cacheDirectory: cache, pasteboardWriter: { _ in false })
+            var finishes = 0
+            let workflow = try makeWorkflow(root: root, fileURL: original, clipboardDirectory: cache,
+                                            writeOriginalFile: false, clipboardService: clipboard,
+                                            escapeKeyDeletesFile: false)
+            workflow.onFinish = { finishes += 1 }
+
+            workflow.handleNoteAction(.copyAndSave(text: "temporary note"))
+            XCTAssertEqual(finishes, 0)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: edited.path))
+            try replacement.write(to: edited, options: .atomic)
+            workflow.handleNoteAction(.close)
+
+            XCTAssertEqual(finishes, 1)
+            XCTAssertEqual(try Data(contentsOf: edited), replacement)
+            let restored = ext == "jpg" ? original : root.appendingPathComponent("photo_2.png")
+            XCTAssertEqual(try Data(contentsOf: restored), originalBytes)
+        }
+    }
+
     private func makeWorkflow(root: URL,
                               fileURL: URL,
                               clipboardDirectory: URL,
                               initialImage: NSImage? = nil,
-                              initialFilePersistence: Task<URL, Error>? = nil,
+                              initialFilePersistence: Task<ScreenshotService.PersistedCapture, Error>? = nil,
                               initialScreenshotCounter: Int? = nil,
                               writeOriginalFile: Bool = true,
+                              settingsStore customSettingsStore: SettingsStore? = nil,
                               clipboardService: ClipboardService? = nil,
                               customBackupService: BackupService? = nil,
+                              escapeKeyDeletesFile: Bool = true,
                               imageDataWriter: @escaping ScreenshotWorkflowController.ImageDataWriter = {
                                   data, outputURL, originalURL in
                                   try WorkflowImagePersistenceLogic.writeEncodedImageData(
@@ -1123,14 +2453,21 @@ final class ScreenshotWorkflowControllerTests: XCTestCase {
                               removeFile: @escaping ScreenshotWorkflowController.FileRemover = { url in
                                   try FileManager.default.removeItem(at: url)
                               },
-                              deleteConfirmer: @escaping ScreenshotWorkflowController.DeleteConfirmer = { return true }) throws -> ScreenshotWorkflowController {
+                              deleteConfirmer: @escaping ScreenshotWorkflowController.DeleteConfirmer = { return true },
+                              closeConfirmer: @escaping ScreenshotWorkflowController.CloseConfirmer = { return true },
+                              presentation: ScreenshotWorkflowController.Presentation = ScreenshotWorkflowController.Presentation()) throws -> ScreenshotWorkflowController {
         if writeOriginalFile {
             try TestSupport.writeSolidImagePNG(to: fileURL, width: 80, height: 40)
         }
 
-        let settingsStore = SettingsStore(fileManager: .default,
+        let settingsStore: SettingsStore
+        if let customSettingsStore {
+            settingsStore = customSettingsStore
+        } else {
+            settingsStore = SettingsStore(fileManager: .default,
                                           fileURL: root.appendingPathComponent("settings.json"))
-        settingsStore.load()
+            settingsStore.load()
+        }
 
         let backupService = customBackupService ?? BackupService(fileManager: .default,
                                           backupsDirectory: root.appendingPathComponent("backups", isDirectory: true))
@@ -1145,10 +2482,14 @@ final class ScreenshotWorkflowControllerTests: XCTestCase {
                                             clipboardService: resolvedClipboard,
                                             backupService: backupService,
                                             sourceScreen: nil,
-                                            escapeKeyDeletesFile: true,
+                                            escapeKeyDeletesFile: escapeKeyDeletesFile,
                                             imageDataWriter: imageDataWriter,
                                             errorPresenter: errorPresenter,
                                             removeFile: removeFile,
-                                            deleteConfirmer: deleteConfirmer)
+                                            deleteConfirmer: deleteConfirmer,
+                                            closeConfirmer: closeConfirmer,
+                                            presentation: presentation,
+                                            runInBackground: { $0() },
+                                            deliverOnMain: { $0() })
     }
 }

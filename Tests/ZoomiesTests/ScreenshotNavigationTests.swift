@@ -33,7 +33,9 @@ final class ScreenshotNavigationTests: XCTestCase {
                 deleteConfirmer: { true },
                 presentation: .init(rename: { [unowned self] in renames.append($0) },
                                     note: { [unowned self] in notes.append($0) },
-                                    editor: { [unowned self] in editors.append($0) }))
+                                    editor: { [unowned self] in editors.append($0) }),
+                runInBackground: { $0() },
+                deliverOnMain: { $0() })
             workflow.onFinish = { [unowned self] in finishes += 1 }
         }
         deinit { workflow.cancel(); TestSupport.removeIfExists(root) }

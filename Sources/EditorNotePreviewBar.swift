@@ -15,6 +15,7 @@ final class EditorNotePreviewBar: NSView {
         set {
             guard newValue != textView.string else { return }
             textView.string = newValue
+            cachedTextHeight = nil
             needsLayout = true
         }
     }
@@ -22,6 +23,7 @@ final class EditorNotePreviewBar: NSView {
     private let scrollView = NSTextView.scrollableTextView()
     private let textView: NSTextView
     private lazy var heightConstraint = heightAnchor.constraint(equalToConstant: 0)
+    private var cachedTextHeight: (width: CGFloat, text: String, height: CGFloat)?
 
     init(text: String, maxHeight: CGFloat) {
         self.maxHeight = maxHeight
@@ -61,6 +63,12 @@ final class EditorNotePreviewBar: NSView {
 
     /// Height the full text needs at `width`, including insets.
     func textHeight(forWidth width: CGFloat) -> CGFloat {
+        let currentText = textView.string
+        if let cached = cachedTextHeight,
+           abs(cached.width - width) < 0.01,
+           cached.text == currentText {
+            return cached.height
+        }
         let inset = textView.textContainerInset
         let container = NSTextContainer(size: NSSize(width: max(width - inset.width * 2, 1),
                                                      height: .greatestFiniteMagnitude))
@@ -70,7 +78,9 @@ final class EditorNotePreviewBar: NSView {
         let storage = NSTextStorage(attributedString: textView.attributedString())
         storage.addLayoutManager(layoutManager)
         layoutManager.ensureLayout(for: container)
-        return ceil(layoutManager.usedRect(for: container).height) + inset.height * 2
+        let height = ceil(layoutManager.usedRect(for: container).height) + inset.height * 2
+        cachedTextHeight = (width: width, text: currentText, height: height)
+        return height
     }
 
     func preferredHeight(forWidth width: CGFloat) -> CGFloat {

@@ -30,7 +30,9 @@ final class ScratchpadServiceTests: XCTestCase {
                                         showRename: { [unowned self] in shownRenames.append($0) },
                                         showEditor: { [unowned self] in shownEditors.append($0) },
                                         errorPresenter: { [unowned self] title, _ in errors.append(title) },
-                                        confirmDiscard: { [unowned self] in confirms += 1; return confirmAnswer })
+                                        confirmDiscard: { [unowned self] in confirms += 1; return confirmAnswer },
+                                        runInBackground: { $0() },
+                                        deliverOnMain: { work in MainActor.assumeIsolated(work) })
         }
         func files() -> [String] { (try? FileManager.default.contentsOfDirectory(atPath: desktop.path))?.sorted() ?? [] }
         deinit { TestSupport.removeIfExists(root) }
@@ -211,6 +213,277 @@ final class ScratchpadServiceTests: XCTestCase {
         f.service.open(date: date)
         f.service.handleNoteAction(.goToEditor(text: "x"))
         XCTAssertEqual(f.service.presentedPanel, .editor)
+    }
+
+    func testAsyncOffMainSaveWritesFileAndCopiesPreloadedImageOnMain() async throws {
+        _ = NSApplication.shared
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let desktop = root.appendingPathComponent("desktop")
+
+        var copiedObjects: [any NSPasteboardWriting] = []
+        var copiedOnMain = false
+        let clipboard = ClipboardService(cacheDirectory: root.appendingPathComponent("cache"),
+                                         pasteboardWriter: { objects in
+                                             copiedOnMain = Thread.isMainThread
+                                             copiedObjects = objects
+                                             return true
+                                         })
+        // Uses default async background + main-thread delivery runners.
+        let service = ScratchpadService(clipboardService: clipboard,
+                                        drawingEditorEnabled: false,
+                                        desktopDirectory: desktop,
+                                        showNote: { _ in },
+                                        showRename: { _ in },
+                                        showEditor: { _ in },
+                                        errorPresenter: { title, msg in XCTFail("Unexpected error: \(title): \(msg)") },
+                                        confirmDiscard: { true })
+        service.open(date: date)
+        service.handleNoteAction(.copyAndSave(text: "Saved off main"))
+
+        for _ in 0..<200 {
+            if service.presentedPanel == nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(service.presentedPanel)
+        XCTAssertTrue(copiedOnMain)
+        XCTAssertEqual(copiedObjects.count, 2, "Copy+Save must publish both URL and preloaded NSImage")
+        let savedURL = try XCTUnwrap(copiedObjects.first as? URL)
+        XCTAssertTrue(copiedObjects[1] is NSImage)
+        let savedData = try Data(contentsOf: savedURL)
+        XCTAssertEqual(PNGMetadata.extractInkNote(fromPNG: savedData)?.note, "Saved off main")
+    }
+
+    func testInFlightSaveBlocksNavigationAndPanelEditingThenReenablesOnFailure() throws {
+        _ = NSApplication.shared
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let desktop = root.appendingPathComponent("desktop")
+
+        var pendingBackgroundWork: [() -> Void] = []
+        var acceptsClipboard = false
+        var errors: [String] = []
+        let clipboard = ClipboardService(cacheDirectory: root.appendingPathComponent("cache"),
+                                         pasteboardWriter: { _ in acceptsClipboard })
+        let service = ScratchpadService(clipboardService: clipboard,
+                                        drawingEditorEnabled: true,
+                                        desktopDirectory: desktop,
+                                        showNote: { _ in },
+                                        showRename: { _ in },
+                                        showEditor: { _ in },
+                                        errorPresenter: { title, _ in errors.append(title) },
+                                        confirmDiscard: { true },
+                                        runInBackground: { pendingBackgroundWork.append($0) },
+                                        deliverOnMain: { work in MainActor.assumeIsolated(work) })
+
+        service.open(date: date)
+        let notePanel = try XCTUnwrap(service.notePanel)
+        XCTAssertTrue(notePanel.isEditingEnabled)
+
+        service.handleNoteAction(.copyAndSave(text: "Submitted text"))
+        XCTAssertTrue(service.isSaving)
+        XCTAssertFalse(notePanel.isEditingEnabled, "Editing must be disabled while background save is in flight")
+
+        // Attempting to type or navigate while saving must be ignored.
+        let textView = try XCTUnwrap(Self.findTextView(in: notePanel.window?.contentView))
+        XCTAssertFalse(textView.shouldChangeText(in: NSRange(location: 0, length: 0), replacementString: "extra"))
+        service.handleNoteAction(.goToEditor(text: "extra"))
+        service.handleNoteAction(.backToRename(text: "extra"))
+        service.handleNoteAction(.close)
+        XCTAssertEqual(service.presentedPanel, .note)
+        XCTAssertNil(service.editor)
+        XCTAssertNil(service.renamePanel)
+
+        // Complete the queued background save; clipboard fails so panel stays open and re-enables editing.
+        XCTAssertEqual(pendingBackgroundWork.count, 1)
+        pendingBackgroundWork.removeFirst()()
+        XCTAssertFalse(service.isSaving)
+        XCTAssertEqual(errors, ["Couldn't copy note"])
+        XCTAssertEqual(service.presentedPanel, .note)
+        XCTAssertTrue(notePanel.isEditingEnabled, "Editing must re-enable after save/copy failure for retry")
+        XCTAssertTrue(textView.shouldChangeText(in: NSRange(location: 0, length: 0), replacementString: "ok"))
+
+        // Also verify editor interaction locks while saving and re-enables on failure.
+        service.handleNoteAction(.goToEditor(text: "Submitted text"))
+        let editor = try XCTUnwrap(service.editor)
+        XCTAssertTrue(editor.isInteractionEnabled)
+        editor.perform(.copyAndSave)
+        XCTAssertTrue(service.isSaving)
+        XCTAssertFalse(editor.isInteractionEnabled)
+        XCTAssertFalse(editor.textView.isEditable)
+        service.handleEditorAction(.backToNote(editor.noteDocument))
+        XCTAssertEqual(service.presentedPanel, .editor)
+
+        pendingBackgroundWork.removeFirst()()
+        XCTAssertFalse(service.isSaving)
+        XCTAssertTrue(editor.isInteractionEnabled)
+        XCTAssertTrue(editor.textView.isEditable)
+
+        acceptsClipboard = true
+        editor.perform(.copyAndSave)
+        pendingBackgroundWork.removeFirst()()
+        XCTAssertNil(service.presentedPanel)
+    }
+
+    func testNewNoteSaveDoesNotOverwriteConcurrentFileCreatedBeforeWrite() throws {
+        _ = NSApplication.shared
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let desktop = root.appendingPathComponent("desktop")
+        try FileManager.default.createDirectory(at: desktop, withIntermediateDirectories: true)
+
+        var pendingBackgroundWork: [() -> Void] = []
+        let clipboard = ClipboardService(cacheDirectory: root.appendingPathComponent("cache"),
+                                         pasteboardWriter: { _ in true })
+        let service = ScratchpadService(clipboardService: clipboard,
+                                        drawingEditorEnabled: false,
+                                        desktopDirectory: desktop,
+                                        showNote: { _ in },
+                                        showRename: { _ in },
+                                        showEditor: { _ in },
+                                        errorPresenter: { title, msg in XCTFail("Unexpected error: \(title): \(msg)") },
+                                        confirmDiscard: { true },
+                                        runInBackground: { pendingBackgroundWork.append($0) },
+                                        deliverOnMain: { work in MainActor.assumeIsolated(work) })
+
+        service.open(date: date)
+        service.handleNoteAction(.save(text: "Scratchpad content"))
+        XCTAssertEqual(pendingBackgroundWork.count, 1)
+
+        // Another workflow claims defaultName.png before Scratchpad's background worker writes.
+        let competing = desktop.appendingPathComponent(defaultName + ".png")
+        try Data("competing screenshot".utf8).write(to: competing)
+
+        pendingBackgroundWork.removeFirst()()
+        XCTAssertEqual(try Data(contentsOf: competing), Data("competing screenshot".utf8),
+                       "Concurrent save must never overwrite pre-existing file")
+        let suffixed = desktop.appendingPathComponent(defaultName + "_2.png")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: suffixed.path))
+        XCTAssertEqual(PNGMetadata.extractInkNote(fromPNG: try Data(contentsOf: suffixed))?.note, "Scratchpad content")
+    }
+
+    func testOversizedOrInvalidInkNoteIsRejectedWithoutOverwritingExistingFile() throws {
+        _ = NSApplication.shared
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let desktop = root.appendingPathComponent("desktop")
+        try FileManager.default.createDirectory(at: desktop, withIntermediateDirectories: true)
+
+        // Save a valid note first.
+        let existingURL = desktop.appendingPathComponent("existing.png")
+        let initialDoc = InkNoteDocument(note: "Valid original note")
+        let initialPNG = try XCTUnwrap(InkNoteRenderer.pngData(for: initialDoc))
+        try initialPNG.write(to: existingURL)
+
+        var errors: [(String, String)] = []
+        let clipboard = ClipboardService(cacheDirectory: root.appendingPathComponent("cache"),
+                                         pasteboardWriter: { _ in true })
+        // Tight chunk cap so the updated note exceeds the reader limit.
+        let service = ScratchpadService(clipboardService: clipboard,
+                                        drawingEditorEnabled: true,
+                                        desktopDirectory: desktop,
+                                        showNote: { _ in },
+                                        showRename: { _ in },
+                                        showEditor: { _ in },
+                                        errorPresenter: { title, msg in errors.append((title, msg)) },
+                                        confirmDiscard: { true },
+                                        runInBackground: { $0() },
+                                        deliverOnMain: { work in MainActor.assumeIsolated(work) },
+                                        maxInkNoteChunkBytes: 40)
+
+        // 1. Oversized chunk rejection preserves existing saved file and keeps editor open.
+        service.open(existing: existingURL, document: initialDoc)
+        service.handleNoteAction(.save(text: "This updated text exceeds the 40-byte chunk limit"))
+        XCTAssertEqual(errors.map(\.0), ["Couldn't save note"])
+        XCTAssertEqual(service.presentedPanel, .note, "Panel must stay open after oversized-note rejection")
+        XCTAssertEqual(try Data(contentsOf: existingURL), initialPNG,
+                       "Existing editable note on disk must not be overwritten")
+
+        // 2. Document failing isSafeToRestore (e.g. >999 markers) is also rejected before disk write.
+        var invalidDoc = InkNoteDocument(note: "Too many markers")
+        invalidDoc.markers = (1...(InkNoteDocument.maximumMarkers + 1)).map {
+            .init(number: $0, x: 10, y: 10, color: "#ff3b30")
+        }
+        service.handleEditorAction(.save(invalidDoc))
+        XCTAssertEqual(errors.count, 2)
+        XCTAssertEqual(errors.last?.0, "Couldn't save note")
+        XCTAssertEqual(try Data(contentsOf: existingURL), initialPNG)
+    }
+
+    func testRenameNoteWarnsWhenOldFileCannotBeRemovedWhileKeepingNewFile() throws {
+        _ = NSApplication.shared
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let desktop = root.appendingPathComponent("desktop")
+        try FileManager.default.createDirectory(at: desktop, withIntermediateDirectories: true)
+
+        let oldURL = desktop.appendingPathComponent("old-note.png")
+        let initialDoc = InkNoteDocument(note: "Original content")
+        try XCTUnwrap(InkNoteRenderer.pngData(for: initialDoc)).write(to: oldURL)
+
+        var warnings: [(title: String, message: String)] = []
+        let clipboard = ClipboardService(cacheDirectory: root.appendingPathComponent("cache"),
+                                         pasteboardWriter: { _ in true })
+        let service = ScratchpadService(clipboardService: clipboard,
+                                        drawingEditorEnabled: false,
+                                        desktopDirectory: desktop,
+                                        showNote: { _ in },
+                                        showRename: { _ in },
+                                        showEditor: { _ in },
+                                        errorPresenter: { title, msg in warnings.append((title, msg)) },
+                                        confirmDiscard: { true },
+                                        runInBackground: { $0() },
+                                        deliverOnMain: { work in MainActor.assumeIsolated(work) },
+                                        removeFile: { _ in
+                                            throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError,
+                                                          userInfo: [NSLocalizedDescriptionKey: "Locked file"])
+                                        })
+
+        service.open(existing: oldURL, document: initialDoc)
+        service.handleNoteAction(.backToRename(text: "Updated content"))
+        service.handleRenameAction(.save(newName: "new-note.png"))
+
+        let newURL = desktop.appendingPathComponent("new-note.png")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: newURL.path), "New renamed note must be saved intact")
+        XCTAssertEqual(PNGMetadata.extractInkNote(fromPNG: try Data(contentsOf: newURL))?.note, "Updated content")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: oldURL.path), "Locked old file still on disk")
+        XCTAssertEqual(warnings.count, 1)
+        XCTAssertEqual(warnings[0].title, "Couldn't remove old note file")
+        XCTAssertTrue(warnings[0].message.contains("new-note.png"))
+        XCTAssertTrue(warnings[0].message.contains("old-note.png"))
+        XCTAssertNil(service.presentedPanel, "Warning is non-fatal and flow finishes with saved file intact")
+    }
+
+    func testSavingReopenedNotePreservesChangedFileForSameNameAndRename() throws {
+        for requestedName in ["note.png", "renamed.png"] {
+            let f = try Fixture()
+            try FileManager.default.createDirectory(at: f.desktop, withIntermediateDirectories: true)
+            let originalURL = f.desktop.appendingPathComponent("note.png")
+            let original = InkNoteDocument(note: "original")
+            let replacement = try XCTUnwrap(InkNoteRenderer.pngData(for: InkNoteDocument(note: "replacement")))
+            try XCTUnwrap(InkNoteRenderer.pngData(for: original)).write(to: originalURL)
+            f.service.open(existing: originalURL, document: original)
+            try replacement.write(to: originalURL, options: .atomic)
+
+            f.service.handleNoteAction(.backToRename(text: "Take this edit"))
+            f.service.handleRenameAction(.save(newName: requestedName))
+
+            let savedName = requestedName == "note.png" ? "note_2.png" : requestedName
+            let saved = try Data(contentsOf: f.desktop.appendingPathComponent(savedName))
+            XCTAssertEqual(try Data(contentsOf: originalURL), replacement)
+            XCTAssertEqual(PNGMetadata.extractInkNote(fromPNG: saved)?.note, "Take this edit")
+            XCTAssertEqual(f.errors, ["Couldn't remove old note file"])
+            XCTAssertNil(f.service.presentedPanel)
+        }
+    }
+
+    private static func findTextView(in view: NSView?) -> NSTextView? {
+        guard let view else { return nil }
+        if let textView = view as? NSTextView { return textView }
+        for child in view.subviews {
+            if let match = findTextView(in: child) { return match }
+        }
+        return nil
     }
 
     private static func labelText(in view: NSView) -> String {

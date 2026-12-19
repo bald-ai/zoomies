@@ -7,9 +7,11 @@ import AppKit
 /// One instance exists per screenshot and is owned by `ScreenshotService`.
 final class ScreenshotWorkflowController {
     typealias ImageDataWriter = (_ data: Data, _ outputURL: URL, _ originalURL: URL) throws -> URL
+    typealias DetailedImageDataWriter = (_ data: Data, _ outputURL: URL, _ originalURL: URL) throws -> WorkflowImageWriteResult
     typealias ErrorPresenter = (_ title: String, _ message: String) -> Void
     typealias FileRemover = (_ url: URL) throws -> Void
     typealias DeleteConfirmer = () -> Bool
+    typealias CloseConfirmer = () -> Bool
 
     struct Presentation {
         var rename: (RenamePanelController) -> Void = { $0.show() }
@@ -19,66 +21,95 @@ final class ScreenshotWorkflowController {
     private let presentation: Presentation
 
     private var fileURL: URL
+    private var fileVersion: WorkflowFileVersion?
     private var initialImage: NSImage?
-    private var initialFilePersistence: Task<URL, Error>?
+    private var initialFilePersistence: Task<ScreenshotService.PersistedCapture, Error>?
     private var initialFileReadyURL: URL?
+    private var pendingInitialRenameName: String?
     private let initialScreenshotCounter: Int?
     private let settingsStore: SettingsStore
     private let clipboardService: ClipboardService
     private let backupService: BackupService
     private let sourceScreen: NSScreen?
     private let escapeKeyDeletesFile: Bool
-    private let imageDataWriter: ImageDataWriter
+    private let imageDataWriter: DetailedImageDataWriter
     private let errorPresenter: ErrorPresenter
     private let removeFile: FileRemover
     private let deleteConfirmer: DeleteConfirmer
+    private let closeConfirmer: CloseConfirmer
+    private let runInBackground: (@escaping () -> Void) -> Void
+    private let deliverOnMain: (@escaping () -> Void) -> Void
+    private let persistenceTracker: PersistenceActivityTracker
+    private let safetyLimits: ImageSafetyLimits
 
-    /// The clean (pre-note) original used to round-trip prompt edits when a saved
-    /// PNG is reopened. For a fresh capture this is the in-memory image; for a
-    /// reopened Zoomies PNG it is the original recovered from embedded metadata,
-    /// so repeated re-edits never bake a note on top of an already-burned image.
-    /// Encoded on first use: fresh captures only need it when a note is burned.
-    private lazy var cleanOriginalPNG: Data? =
-        recoveredCleanOriginalPNG ?? freshCaptureImage.flatMap(ImageEncoding.pngData(from:))
-    private let recoveredCleanOriginalPNG: Data?
-    /// The capture as taken, retained so `cleanOriginalPNG` can be encoded
-    /// lazily even after `initialImage` is released on persistence.
+    /// The clean (pre-note) PNG bytes recovered on reopen or encoded when a
+    /// note is first burned in this workflow, so editing or clearing a note
+    /// after a failed Copy+Save never reads back the already-burned file.
+    private var retainedCleanOriginalPNG: Data?
+    /// The capture as taken, retained as a clean pre-note fallback even after
+    /// `initialImage` is released on initial persistence.
     private let freshCaptureImage: NSImage?
     private let initialEditorState: EditorCanvasState?
+    private let initialReopenedPrompt: String
+    private var hadReopenedBurnedPrompt: Bool
 
     private var renameController: RenamePanelController?
     private var noteController: ScreenshotNotePanelController?
     private var editorController: EditorWindowController?
 
-    var pendingNoteText: String = ""
+    var pendingNoteText: String = "" {
+        didSet {
+            if oldValue != pendingNoteText {
+                publishedCopyAndDelete = nil
+            }
+        }
+    }
+    private var pendingEditorDraft: EditorDraft?
     private var pendingEditedImage: NSImage?
     private var pendingEditorState: EditorCanvasState?
+    private var editorRevision = 0
+    private var lastSavedImage: NSImage?
     private var burnedNoteText: String = ""
     private var hasCreatedBackup = false
     private var backupOriginalURL: URL?
-    private var isFinalActionInProgress = false
+    private var isFinalActionInProgress = false {
+        didSet { updatePanelEditingEnabled() }
+    }
     private var hasFinished = false
-    private var publishedCopyAndDeleteURL: URL?
+
+    private struct PublishedCopyAndDelete {
+        struct Fingerprint: Equatable {
+            let sourceURL: URL
+            let noteText: String?
+            let editorRevision: Int
+        }
+
+        let url: URL
+        let cachedVersion: WorkflowFileVersion
+        let changeCount: Int
+        let preloadedImage: NSImage?
+        let fingerprint: Fingerprint
+    }
+
+    private var publishedCopyAndDelete: PublishedCopyAndDelete?
 
     /// Optional callback invoked once the workflow has fully completed.
     var onFinish: (() -> Void)?
 
+    var hasInFlightPersistence: Bool { persistenceTracker.hasActiveOperations }
+
     init(fileURL: URL,
          initialImage: NSImage? = nil,
-         initialFilePersistence: Task<URL, Error>? = nil,
+         initialFilePersistence: Task<ScreenshotService.PersistedCapture, Error>? = nil,
          initialScreenshotCounter: Int? = nil,
+         preloadedMetadata: WorkflowReopenMetadata? = nil,
          settingsStore: SettingsStore,
          clipboardService: ClipboardService,
          backupService: BackupService,
          sourceScreen: NSScreen?,
          escapeKeyDeletesFile: Bool,
-         imageDataWriter: @escaping ImageDataWriter = { data, outputURL, originalURL in
-             try WorkflowImagePersistenceLogic.writeEncodedImageData(
-                 data,
-                 to: outputURL,
-                 originalURL: originalURL
-             )
-         },
+         imageDataWriter: ImageDataWriter? = nil,
+         detailedImageDataWriter: DetailedImageDataWriter? = nil,
          errorPresenter: @escaping ErrorPresenter = { title, message in
              AlertPresenter.presentWarning(title: title, message: message)
          },
@@ -86,9 +117,21 @@ final class ScreenshotWorkflowController {
              try FileManager.default.removeItem(at: url)
          },
          deleteConfirmer: DeleteConfirmer? = nil,
-         presentation: Presentation = Presentation()) {
+         closeConfirmer: CloseConfirmer? = nil,
+         presentation: Presentation = Presentation(),
+         persistenceTracker: PersistenceActivityTracker = PersistenceActivityTracker(),
+         safetyLimits: ImageSafetyLimits = .runtime,
+         runInBackground: @escaping (@escaping () -> Void) -> Void = { work in
+             DispatchQueue.global(qos: .userInitiated).async(execute: work)
+         },
+         deliverOnMain: @escaping (@escaping () -> Void) -> Void = { work in
+             DispatchQueue.main.async(execute: work)
+         }) {
         self.presentation = presentation
+        self.persistenceTracker = persistenceTracker
+        self.safetyLimits = safetyLimits
         self.fileURL = fileURL
+        self.fileVersion = initialFilePersistence == nil ? WorkflowFileVersion(at: fileURL) : nil
         self.initialFilePersistence = initialFilePersistence
         self.initialScreenshotCounter = initialScreenshotCounter
         self.settingsStore = settingsStore
@@ -96,19 +139,41 @@ final class ScreenshotWorkflowController {
         self.backupService = backupService
         self.sourceScreen = sourceScreen
         self.escapeKeyDeletesFile = escapeKeyDeletesFile
-        self.imageDataWriter = imageDataWriter
+        if let detailedImageDataWriter {
+            self.imageDataWriter = detailedImageDataWriter
+        } else if let imageDataWriter {
+            self.imageDataWriter = { data, outputURL, originalURL in
+                let writtenURL = try imageDataWriter(data, outputURL, originalURL)
+                return WorkflowImageWriteResult(writtenURL: writtenURL, writtenVersion: WorkflowFileVersion(at: writtenURL))
+            }
+        } else {
+            self.imageDataWriter = { data, outputURL, originalURL in
+                try WorkflowImagePersistenceLogic.writeEncodedImageDataWithDetails(
+                    data,
+                    to: outputURL,
+                    originalURL: originalURL
+                )
+            }
+        }
         self.errorPresenter = errorPresenter
         self.removeFile = removeFile
+        self.runInBackground = runInBackground
+        self.deliverOnMain = deliverOnMain
         self.deleteConfirmer = deleteConfirmer ?? {
             ScreenshotWorkflowController.defaultDeleteConfirmation(
                 confirmBeforeClosing: settingsStore.settings.confirmBeforeClosing
             )
         }
+        self.closeConfirmer = closeConfirmer ?? {
+            ScreenshotWorkflowController.defaultCloseConfirmation()
+        }
 
-        let reopen = WorkflowReopenMetadataLogic.resolve(fileURL: fileURL, initialImage: initialImage)
-        self.recoveredCleanOriginalPNG = reopen.cleanOriginalPNG
+        let reopen = preloadedMetadata ?? WorkflowReopenMetadataLogic.resolve(fileURL: fileURL, initialImage: initialImage, limits: safetyLimits)
+        self.retainedCleanOriginalPNG = reopen.cleanOriginalPNG
         self.freshCaptureImage = initialImage
         self.initialEditorState = reopen.editorState
+        self.initialReopenedPrompt = reopen.prompt ?? ""
+        self.hadReopenedBurnedPrompt = reopen.prompt != nil
         // Swap the burned-on-disk image for the recovered clean original and
         // pre-fill the prompt the user previously typed.
         self.initialImage = reopen.image ?? initialImage
@@ -141,8 +206,31 @@ final class ScreenshotWorkflowController {
         renameController = nil
         noteController = nil
         editorController = nil
+        pendingEditorDraft = nil
         pendingEditedImage = nil
         pendingEditorState = nil
+        lastSavedImage = nil
+    }
+
+    private func updatePanelEditingEnabled() {
+        let enabled = !isFinalActionInProgress && !hasFinished
+        noteController?.setEditingEnabled(enabled)
+        renameController?.setEditingEnabled(enabled)
+    }
+
+    /// Returns an in-memory image only when it matches the pixels currently on
+    /// disk at `fileURL`. Otherwise returns `nil` so `ClipboardService` reads
+    /// the actual saved PNG from disk instead of reusing a clean pre-note baseline.
+    private var currentOnDiskPreloadedImage: NSImage? {
+        if let lastSavedImage {
+            return lastSavedImage
+        }
+        guard !hadReopenedBurnedPrompt,
+              burnedNoteText.isEmpty,
+              initialEditorState == nil else {
+            return nil
+        }
+        return initialImage
     }
 
     // MARK: - Panels
@@ -154,7 +242,7 @@ final class ScreenshotWorkflowController {
             }
             return
         }
-        let controller = RenamePanelController(initialFilename: fileURL.lastPathComponent,
+        let controller = RenamePanelController(initialFilename: pendingInitialRenameName ?? fileURL.lastPathComponent,
                                                escapeKeyDeletesFile: escapeKeyDeletesFile)
         controller.onAction = { [weak self] action in
             self?.handleRenameAction(action)
@@ -222,24 +310,47 @@ final class ScreenshotWorkflowController {
         }
 
         let sanitizedFullName = sanitizeFilename(trimmed, preservingExtensionOf: fileURL)
-        if sanitizedFullName == fileURL.lastPathComponent {
+        if isWaitingForInitialFilePersistence || hasUnpersistedInitialCapture {
+            if sanitizedFullName != fileURL.lastPathComponent {
+                pendingInitialRenameName = sanitizedFullName
+                fileURL = fileURL.deletingLastPathComponent().appendingPathComponent(sanitizedFullName)
+                publishedCopyAndDelete = nil
+            }
+            return true
+        }
+        return moveFile(toName: sanitizedFullName)
+    }
+
+    private func moveFile(toName name: String) -> Bool {
+        if name == fileURL.lastPathComponent {
+            pendingInitialRenameName = nil
             return true
         }
 
         let directory = fileURL.deletingLastPathComponent()
-        let requestedURL = directory.appendingPathComponent(sanitizedFullName)
-        let targetURL = urlsReferToSameFile(fileURL, requestedURL)
-            ? requestedURL
-            : uniqueURL(forProposedName: sanitizedFullName, in: directory)
-
-        if isWaitingForInitialFilePersistence || hasUnpersistedInitialCapture {
-            fileURL = targetURL
-            return true
-        }
-
+        let requestedURL = directory.appendingPathComponent(name)
         do {
-            try FileManager.default.moveItem(at: fileURL, to: targetURL)
-            fileURL = targetURL
+            if let fileVersion, !fileVersion.matches(fileURL) {
+                throw CocoaError(.fileNoSuchFile, userInfo: [
+                    NSLocalizedDescriptionKey: "The screenshot changed on disk. Reopen it in Zoomies to work with the current file."
+                ])
+            }
+            let movedURL: URL
+            if urlsReferToSameFile(fileURL, requestedURL) {
+                try FileManager.default.moveItem(at: fileURL, to: requestedURL)
+                movedURL = requestedURL
+            } else {
+                movedURL = try UniqueFileURLLogic.moveFileUniquely(
+                    from: fileURL,
+                    proposedName: name,
+                    preferredURL: requestedURL,
+                    in: directory
+                )
+            }
+            fileURL = movedURL
+            fileVersion = WorkflowFileVersion(at: movedURL)
+            pendingInitialRenameName = nil
+            publishedCopyAndDelete = nil
             return true
         } catch {
             presentError(title: "Rename failed", message: error.localizedDescription)
@@ -247,16 +358,13 @@ final class ScreenshotWorkflowController {
         }
     }
 
-    private func sanitizeFilename(_ input: String, preservingExtensionOf url: URL) -> String {
-        WorkflowFilenameLogic.sanitizeFilename(input, preservingExtensionOf: url)
+    private func applyDeferredInitialRenameIfNeeded() -> Bool {
+        guard let pendingInitialRenameName else { return true }
+        return moveFile(toName: pendingInitialRenameName)
     }
 
-    private func uniqueURL(forProposedName name: String, in directory: URL) -> URL {
-        WorkflowFilenameLogic.uniqueURL(
-            forProposedName: name,
-            in: directory,
-            fileExists: { FileManager.default.fileExists(atPath: $0) }
-        )
+    private func sanitizeFilename(_ input: String, preservingExtensionOf url: URL) -> String {
+        WorkflowFilenameLogic.sanitizeFilename(input, preservingExtensionOf: url)
     }
 
     private func urlsReferToSameFile(_ first: URL, _ second: URL) -> Bool {
@@ -310,16 +418,26 @@ final class ScreenshotWorkflowController {
         noteController = nil
 
         if let existing = editorController {
-            // Rebuild the editor from the current composite image so a changed note
-            // preview is reflected when returning Note -> Editor.
-            pendingEditedImage = existing.currentCompositeImage()
-            pendingEditorState = existing.currentEditableState()
+            // Keep the in-memory drawing without PNG encoding/decoding when
+            // rebuilding the editor for an updated note preview.
+            pendingEditorDraft = existing.currentDraft()
+            pendingEditedImage = nil
+            pendingEditorState = nil
+            editorRevision += 1
+            publishedCopyAndDelete = nil
             existing.dismissWithoutCompletion()
             editorController = nil
         }
 
         let editor: EditorWindowController?
-        if let pendingEditedImage {
+        if let pendingEditorDraft {
+            editor = EditorWindowController(image: pendingEditorDraft.drawing.baseImage,
+                                            settingsStore: settingsStore,
+                                            notePreview: text,
+                                            targetScreen: sourceScreen,
+                                            escapeKeyDeletesFile: escapeKeyDeletesFile,
+                                            initialDraft: pendingEditorDraft)
+        } else if let pendingEditedImage {
             editor = EditorWindowController(image: pendingEditedImage,
                                             settingsStore: settingsStore,
                                             notePreview: text,
@@ -328,6 +446,13 @@ final class ScreenshotWorkflowController {
                                             initialState: pendingEditorState)
         } else if let initialImage {
             editor = EditorWindowController(image: initialImage,
+                                            settingsStore: settingsStore,
+                                            notePreview: text,
+                                            targetScreen: sourceScreen,
+                                            escapeKeyDeletesFile: escapeKeyDeletesFile,
+                                            initialState: initialEditorState)
+        } else if let cleanBase = retainedCleanOriginalPNG.flatMap({ ImageSafety.loadImageIfSafe($0, limits: safetyLimits) }) ?? freshCaptureImage {
+            editor = EditorWindowController(image: cleanBase,
                                             settingsStore: settingsStore,
                                             notePreview: text,
                                             targetScreen: sourceScreen,
@@ -350,13 +475,14 @@ final class ScreenshotWorkflowController {
         editor.onComplete = { [weak self] image, action, editorState in
             self?.handleEditorCompletion(editedImage: image, action: action, editorState: editorState)
         }
+        editor.onCompleteDraft = { [weak self] draft, action in
+            self?.handleEditorDraftCompletion(draft: draft, action: action)
+        }
         // The editor confirms Esc/X cancellation itself so a Cancel leaves the
         // window open with drawings intact. The workflow never re-asks, which
         // also keeps fresh captures to a single prompt after persistence lands.
         editor.onConfirmDelete = deleteConfirmer
-        editor.onConfirmClose = {
-            ScreenshotWorkflowController.defaultCloseConfirmation()
-        }
+        editor.onConfirmClose = closeConfirmer
         editor.onBackToNote = { [weak self] in
             self?.returnToNoteFromEditor()
         }
@@ -384,8 +510,11 @@ final class ScreenshotWorkflowController {
 
     private func returnToNoteFromEditor() {
         if let editor = editorController {
-            pendingEditedImage = editor.currentCompositeImage()
-            pendingEditorState = editor.currentEditableState()
+            pendingEditorDraft = editor.currentDraft()
+            pendingEditedImage = nil
+            pendingEditorState = nil
+            editorRevision += 1
+            publishedCopyAndDelete = nil
             editor.dismissWithoutCompletion()
             editorController = nil
         }
@@ -394,33 +523,104 @@ final class ScreenshotWorkflowController {
 
     private struct PreparedOutput {
         var image: NSImage
-        var baselinePNG: Data?
+        var baselineImage: NSImage?
         var prompt: String?
         var editorState: EditorCanvasState?
+        var editorStateSnapshot: EditorStateSnapshot?
+    }
+
+    func handleEditorDraftCompletion(draft: EditorDraft?, action: ScreenshotFinalAction) {
+        guard !hasFinished, !isFinalActionInProgress else { return }
+        let isDiscardAction = action == .deleteOnly || action == .closeOnly
+        if isDiscardAction {
+            // Preserve the current draft until delete/close/backup-restore actually succeeds.
+            if let draft {
+                pendingEditorDraft = draft
+                pendingEditedImage = nil
+                pendingEditorState = nil
+            } else if pendingEditorDraft == nil, let current = editorController?.currentDraft() {
+                pendingEditorDraft = current
+                pendingEditedImage = nil
+                pendingEditorState = nil
+            }
+        } else {
+            pendingEditorDraft = draft
+            pendingEditedImage = nil
+            pendingEditorState = nil
+            editorRevision += 1
+            publishedCopyAndDelete = nil
+        }
+        let reopenOnFailure = editorController != nil
+        if action != .closeOnly, isWaitingForInitialFilePersistence {
+            isFinalActionInProgress = true
+            waitForInitialFilePersistence(for: action) { [weak self] ready in
+                guard let self else { return }
+                self.isFinalActionInProgress = false
+                guard ready else {
+                    self.reopenEditorIfNeeded(afterFailure: reopenOnFailure)
+                    return
+                }
+                self.handleEditorDraftCompletion(draft: draft, action: action)
+            }
+            return
+        }
+        isFinalActionInProgress = true
+        let composite: NSImage?
+        let stateSnapshot: EditorStateSnapshot?
+        if isDiscardAction {
+            composite = nil
+            stateSnapshot = nil
+        } else {
+            composite = draft.map {
+                EditorImageRenderer.compositeImage(of: $0.drawing,
+                                                   croppingTo: EditorImageRenderer.exportBounds(of: $0.drawing))
+            }
+            stateSnapshot = draft?.makeStateSnapshot()
+        }
+        finishEditorAction(image: composite,
+                           action: action,
+                           editorState: nil,
+                           editorStateSnapshot: stateSnapshot,
+                           reopenOnFailure: reopenOnFailure)
     }
 
     func handleEditorCompletion(editedImage: NSImage?, action: ScreenshotFinalAction, editorState: EditorCanvasState? = nil) {
         guard !hasFinished, !isFinalActionInProgress else { return }
-        pendingEditedImage = editedImage
-        pendingEditorState = editorState
+        let isDiscardAction = action == .deleteOnly || action == .closeOnly
+        if isDiscardAction {
+            // Preserve unsaved annotations across Delete/Close until the operation succeeds.
+            if pendingEditorDraft == nil, let current = editorController?.currentDraft() {
+                pendingEditorDraft = current
+                pendingEditedImage = nil
+                pendingEditorState = nil
+            } else if let editedImage {
+                pendingEditorDraft = nil
+                pendingEditedImage = editedImage
+                pendingEditorState = editorState
+            }
+        } else {
+            pendingEditorDraft = nil
+            pendingEditedImage = editedImage
+            pendingEditorState = editorState
+            editorRevision += 1
+            publishedCopyAndDelete = nil
+        }
         let reopenOnFailure = editorController != nil
         if deferEditorCompletion(editedImage: editedImage, action: action,
                                  editorState: editorState, reopenOnFailure: reopenOnFailure) { return }
         isFinalActionInProgress = true
-        guard finishEditorAction(image: editedImage, action: action, editorState: editorState) else {
-            isFinalActionInProgress = false
-            reopenEditorIfNeeded(afterFailure: reopenOnFailure)
-            return
-        }
-        clearPendingEditorState()
-        finishWorkflow()
+        finishEditorAction(image: isDiscardAction ? nil : editedImage,
+                           action: action,
+                           editorState: isDiscardAction ? nil : editorState,
+                           editorStateSnapshot: nil,
+                           reopenOnFailure: reopenOnFailure)
     }
 
     private func deferEditorCompletion(editedImage: NSImage?, action: ScreenshotFinalAction,
                                        editorState: EditorCanvasState?, reopenOnFailure: Bool) -> Bool {
         guard action != .closeOnly, isWaitingForInitialFilePersistence else { return false }
         isFinalActionInProgress = true
-        waitForInitialFilePersistence { [weak self] ready in
+        waitForInitialFilePersistence(for: action) { [weak self] ready in
             guard let self else { return }
             self.isFinalActionInProgress = false
             guard ready else {
@@ -432,48 +632,139 @@ final class ScreenshotWorkflowController {
         return true
     }
 
-    private func finishEditorAction(image: NSImage?, action: ScreenshotFinalAction,
-                                    editorState: EditorCanvasState?) -> Bool {
-        guard retryInitialCapturePersistenceIfNeeded() else { return false }
+    private func finishEditorAction(image: NSImage?,
+                                    action: ScreenshotFinalAction,
+                                    editorState: EditorCanvasState?,
+                                    editorStateSnapshot: EditorStateSnapshot?,
+                                    reopenOnFailure: Bool) {
+        let fail: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.isFinalActionInProgress = false
+            self.reopenEditorIfNeeded(afterFailure: reopenOnFailure)
+        }
+        let succeed: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.clearPendingEditorState()
+            self.finishWorkflow()
+        }
+
+        let requiresInitialDiskFile = action == .saveOnly || action == .copyAndSave
+        if requiresInitialDiskFile {
+            guard retryInitialCapturePersistenceIfNeeded(), applyDeferredInitialRenameIfNeeded() else {
+                fail()
+                return
+            }
+        }
         editorController?.dismissWithoutCompletion()
         editorController = nil
+
         switch action {
         case .closeOnly:
             // Closing discards changes and restores any original backup.
-            guard restoreOriginalFromBackupIfAvailable() else { return false }
+            guard restoreOriginalFromBackupIfAvailable() else { fail(); return }
             removeBackupIfNeeded()
-            return true
+            succeed()
         case .deleteOnly:
-            return deleteSourceFileAndBackup()
-        case .saveOnly, .copyAndSave:
-            if let output = image.flatMap({
-                prepareOutput(image: $0, editorState: editorState, note: pendingNoteText, requireNoteRendering: false)
-            }) {
-                guard saveEditedImage(output.image, baselinePNG: output.baselinePNG,
-                                      prompt: output.prompt, editorState: output.editorState) else { return false }
+            if hasUnpersistedInitialCapture {
+                // Never wrote a file to disk: do not overwrite or delete any intervening file.
+                initialImage = nil
                 removeBackupIfNeeded()
+                succeed()
+                return
             }
-            return performFinalActionEffects(action, copyAndDeleteImage: nil)
+            guard deleteSourceFileAndBackup(closeIfSourceChanged: true) else { fail(); return }
+            succeed()
+        case .saveOnly, .copyAndSave:
+            if let image,
+               let output = prepareOutput(image: image,
+                                          editorState: editorState,
+                                          editorStateSnapshot: editorStateSnapshot,
+                                          note: pendingNoteText,
+                                          requireNoteRendering: false) {
+                saveImageOffMain(output.image,
+                                 baselinePNG: nil,
+                                 baselineImage: output.baselineImage,
+                                 prompt: output.prompt,
+                                 editorState: output.editorState,
+                                 editorStateSnapshot: output.editorStateSnapshot,
+                                 errorTitle: "Failed to save image",
+                                 onSuccess: { [weak self] persistenceToken in
+                                     guard let self else { return }
+                                     if action == .copyAndSave {
+                                         guard self.copySavedScreenshot(
+                                             preloadedImage: output.image,
+                                             onFailureBeforeAlert: { persistenceToken.finish(succeeded: false) }
+                                         ) else {
+                                             fail()
+                                             return
+                                         }
+                                     }
+                                     self.removeBackupIfNeeded()
+                                     succeed()
+                                 },
+                                 onFailure: fail)
+            } else {
+                if action == .copyAndSave {
+                    guard copySavedScreenshot(preloadedImage: currentOnDiskPreloadedImage) else {
+                        fail()
+                        return
+                    }
+                }
+                succeed()
+            }
         case .copyAndDelete:
             // Copy + Delete never rewrites the original; it only copies the edited image.
-            let output = image.flatMap {
-                prepareOutput(image: $0, editorState: editorState, note: pendingNoteText, requireNoteRendering: false)
+            let output = (image ?? (hasUnpersistedInitialCapture ? initialImage : nil)).flatMap {
+                prepareOutput(image: $0,
+                              editorState: editorState,
+                              editorStateSnapshot: editorStateSnapshot,
+                              note: pendingNoteText,
+                              requireNoteRendering: false)
             }
-            return performFinalActionEffects(action, copyAndDeleteImage: output?.image)
+            let unpersisted = hasUnpersistedInitialCapture
+            copyScreenshotForDeletionOffMain(output?.image,
+                                             preloadedFileImage: currentOnDiskPreloadedImage,
+                                             noteText: pendingNoteText) { [weak self] copied, persistenceToken in
+                guard let self else { return }
+                guard copied else {
+                    fail()
+                    return
+                }
+                if unpersisted {
+                    self.initialImage = nil
+                    self.removeBackupIfNeeded()
+                    succeed()
+                    return
+                }
+                guard self.deleteSourceFileAndBackup(onFailureBeforeAlert: {
+                    persistenceToken?.finish(succeeded: false)
+                }) else {
+                    fail()
+                    return
+                }
+                succeed()
+            }
         }
     }
 
     /// Carry edits as a clean baseline and burn a note exactly once. The editor
     /// historically keeps its image if a note cannot render; the input-panel
     /// save instead reports that failure and stays open for retry.
-    private func prepareOutput(image: NSImage, editorState: EditorCanvasState?, note: String?,
+    private func prepareOutput(image: NSImage,
+                               editorState: EditorCanvasState?,
+                               editorStateSnapshot: EditorStateSnapshot?,
+                               note: String?,
                                requireNoteRendering: Bool) -> PreparedOutput? {
-        var output = PreparedOutput(image: image, editorState: editorState)
+        var output = PreparedOutput(image: image,
+                                    baselineImage: nil,
+                                    prompt: nil,
+                                    editorState: editorState,
+                                    editorStateSnapshot: editorStateSnapshot)
         guard let note, let prepared = WorkflowNoteRenderer.prepareNoteText(note) else {
             burnedNoteText = ""
             return output
         }
-        guard let noted = WorkflowNoteRenderer.burn(note: prepared, into: image) else {
+        guard let noted = WorkflowNoteRenderer.burn(note: prepared, into: image, keepingLineBreaks: true) else {
             if requireNoteRendering {
                 presentError(title: "Failed to apply note", message: "Could not render the note text.")
                 return nil
@@ -482,68 +773,137 @@ final class ScreenshotWorkflowController {
             return output
         }
         output.image = noted
-        // Saved output is always PNG, including when the source was a JPEG.
-        output.baselinePNG = ImageEncoding.pngData(from: image)
+        // Defer baseline PNG encoding to the background save worker (and skip it
+        // entirely when editorState is embedded, per Item 4).
+        output.baselineImage = image
         output.prompt = prepared
-        burnedNoteText = prepared
         return output
     }
 
-    private func saveEditedImage(_ image: NSImage,
-                                 baselinePNG: Data?,
-                                 prompt: String?,
-                                 editorState: EditorCanvasState?) -> Bool {
-        ensureBackupExists()
-        return encodeAndWriteImage(image,
-                                   baselinePNG: baselinePNG,
-                                   prompt: prompt,
-                                   editorState: editorState,
-                                   errorTitle: "Failed to save image")
-    }
-
-    private func encodeAndWriteImage(_ image: NSImage,
-                                     baselinePNG: Data?,
-                                     prompt: String?,
-                                     editorState: EditorCanvasState?,
-                                     errorTitle: String) -> Bool {
-        guard let encoded = WorkflowImagePersistenceLogic.encodedImageData(
-            from: image,
-            originalURL: fileURL,
-            cleanOriginalPNG: baselinePNG,
-            prompt: prompt,
-            editorState: editorState,
-            uniqueURL: { name, directory in
-                WorkflowFilenameLogic.uniqueURL(forProposedName: name,
-                                                in: directory,
-                                                fileExists: { FileManager.default.fileExists(atPath: $0) })
-            }
-        ) else {
+    private func saveImageOffMain(_ image: NSImage,
+                                  baselinePNG: Data?,
+                                  baselineImage: NSImage?,
+                                  prompt: String?,
+                                  editorState: EditorCanvasState?,
+                                  editorStateSnapshot: EditorStateSnapshot?,
+                                  errorTitle: String,
+                                  onSuccess: @escaping (PersistenceActivityTracker.Token) -> Void,
+                                  onFailure: @escaping () -> Void) {
+        guard let finalSnapshot = ImageEncoding.snapshotCGImage(from: image) else {
             presentError(title: errorTitle, message: "Could not encode the image.")
-            return false
+            onFailure()
+            return
         }
 
-        do {
-            let finalURL = try imageDataWriter(encoded.data, encoded.outputURL, fileURL)
-            if finalURL != fileURL {
-                fileURL = finalURL
+        let needsBaselineSnapshot = (prompt != nil && !(prompt?.isEmpty ?? true)) && baselinePNG == nil
+        let baselineSnapshot = needsBaselineSnapshot ? baselineImage.flatMap(ImageEncoding.snapshotCGImage(from:)) : nil
+
+        let needsBackup = !hasCreatedBackup
+        let originalURL = fileURL
+        let originalVersion = fileVersion
+        let backup = backupService
+        let writer = imageDataWriter
+        let limits = safetyLimits
+        let persistenceToken = persistenceTracker.begin()
+
+        runInBackground { [weak self] in
+            var backupSucceeded = true
+            if needsBackup {
+                backupSucceeded = backup.createBackup(forOriginalURL: originalURL)
             }
-            return true
-        } catch {
-            presentError(title: errorTitle, message: error.localizedDescription)
-            return false
-        }
-    }
 
-    private func ensureBackupExists() {
-        guard !hasCreatedBackup else { return }
-        if backupService.createBackup(forOriginalURL: fileURL) {
-            hasCreatedBackup = true
-            backupOriginalURL = fileURL
-        } else {
-            presentError(
-                title: "Couldn't back up screenshot",
-                message: "Zoomies couldn't back up the original file, so restoring it later may not work. Your save will continue."
-            )
+            let resolvedEditorState = editorState ?? editorStateSnapshot?.buildState()
+            var producedBaselinePNG: Data? = baselinePNG
+            let cleanOriginalProvider: (() -> Data?)? = baselineSnapshot.map { snapshot in
+                {
+                    let encoded = ImageEncoding.pngData(from: snapshot.cgImage, pointSize: snapshot.pointSize)
+                    producedBaselinePNG = encoded
+                    return encoded
+                }
+            }
+
+            let writeResult: Result<WorkflowImageWriteResult, Error>
+            if let encoded = WorkflowImagePersistenceLogic.encodedImageData(
+                from: finalSnapshot.cgImage,
+                pointSize: finalSnapshot.pointSize,
+                originalURL: originalURL,
+                cleanOriginalPNG: baselinePNG,
+                cleanOriginalPNGProvider: cleanOriginalProvider,
+                prompt: prompt,
+                editorState: resolvedEditorState,
+                limits: limits,
+                uniqueURL: { name, directory in
+                    WorkflowFilenameLogic.uniqueURL(forProposedName: name,
+                                                    in: directory,
+                                                    fileExists: { FileManager.default.fileExists(atPath: $0) })
+                }
+            ) {
+                do {
+                    if let originalVersion, !originalVersion.matches(originalURL) {
+                        throw CocoaError(.fileNoSuchFile, userInfo: [
+                            NSLocalizedDescriptionKey: "The screenshot changed on disk. Reopen it in Zoomies to work with the current file."
+                        ])
+                    }
+                    let written = try writer(encoded.data, encoded.outputURL, originalURL)
+                    writeResult = .success(written)
+                } catch {
+                    writeResult = .failure(error)
+                }
+            } else {
+                writeResult = .failure(NSError(domain: "ScreenshotWorkflowController", code: -1,
+                                               userInfo: [NSLocalizedDescriptionKey: "Could not encode the image."]))
+            }
+
+            self?.deliverOnMain {
+                defer { persistenceToken.finish(succeeded: true) }
+                guard let self, !self.hasFinished else {
+                    if case .failure = writeResult {
+                        persistenceToken.finish(succeeded: false)
+                    }
+                    return
+                }
+                if needsBackup {
+                    if backupSucceeded {
+                        self.hasCreatedBackup = true
+                        self.backupOriginalURL = originalURL
+                    } else {
+                        self.presentError(
+                            title: "Couldn't back up screenshot",
+                            message: "Zoomies couldn't back up the original file, so restoring it later may not work. Your save will continue."
+                        )
+                    }
+                }
+                switch writeResult {
+                case .success(let result):
+                    if result.writtenURL != self.fileURL {
+                        self.fileURL = result.writtenURL
+                    }
+                    self.fileVersion = result.writtenVersion
+                    self.publishedCopyAndDelete = nil
+                    self.lastSavedImage = image
+                    if let prompt, !prompt.isEmpty {
+                        if let producedBaselinePNG {
+                            self.retainedCleanOriginalPNG = producedBaselinePNG
+                        }
+                        self.burnedNoteText = prompt
+                        self.hadReopenedBurnedPrompt = true
+                    } else {
+                        self.burnedNoteText = ""
+                        self.hadReopenedBurnedPrompt = false
+                    }
+                    if let unremoved = result.unremovedOriginalURL {
+                        self.presentError(
+                            title: "Couldn't remove original file",
+                            message: "Saved \(result.writtenURL.lastPathComponent), but Zoomies couldn't remove the old file \(unremoved.lastPathComponent). Both files remain on disk."
+                        )
+                    }
+                    onSuccess(persistenceToken)
+                case .failure(let error):
+                    persistenceToken.finish(succeeded: false)
+                    self.presentError(title: errorTitle, message: error.localizedDescription)
+                    onFailure()
+                }
+            }
         }
     }
 
@@ -575,8 +935,14 @@ final class ScreenshotWorkflowController {
 
         do {
             let directory = fileURL.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try imageData.write(to: fileURL, options: .atomic)
+            let proposedName = pendingInitialRenameName ?? fileURL.lastPathComponent
+            let preferredURL = directory.appendingPathComponent(proposedName)
+            let writtenURL = try UniqueFileURLLogic.writeUniqueFile(
+                imageData,
+                proposedName: proposedName,
+                preferredURL: preferredURL,
+                in: directory
+            )
             if let initialScreenshotCounter {
                 settingsStore.update { settings in
                     settings.screenshotCounter = max(
@@ -585,7 +951,10 @@ final class ScreenshotWorkflowController {
                     )
                 }
             }
-            initialFileReadyURL = fileURL
+            fileURL = writtenURL
+            fileVersion = WorkflowFileVersion(at: writtenURL)
+            initialFileReadyURL = writtenURL
+            pendingInitialRenameName = nil
             self.initialImage = nil
             return true
         } catch {
@@ -594,57 +963,48 @@ final class ScreenshotWorkflowController {
         }
     }
 
-    private func waitForInitialFilePersistence(completion: @escaping (Bool) -> Void) {
-        if let initialFileReadyURL {
-            fileURL = initialFileReadyURL
-            completion(true)
-            return
-        }
-
+    private func waitForInitialFilePersistence(for action: ScreenshotFinalAction,
+                                               completion: @escaping (Bool) -> Void) {
         guard let initialFilePersistence else {
             completion(true)
             return
         }
 
+        let persistenceToken = persistenceTracker.begin()
         Task { [weak self] in
-            guard let self else { return }
+            guard let self else {
+                persistenceToken.finish(succeeded: false)
+                return
+            }
 
             do {
-                let writtenURL = try await initialFilePersistence.value
+                let saved = try await initialFilePersistence.value
                 await MainActor.run {
-                    do {
-                        try self.reconcileInitialFileWriteIfNeeded(writtenURL: writtenURL)
+                    defer { persistenceToken.finish(succeeded: true) }
+                    // Adopt the URL actually claimed by the write before applying
+                    // any pending rename. A failed move leaves the request intact.
+                    self.fileURL = saved.url
+                    self.fileVersion = saved.version
+                    self.initialFileReadyURL = saved.url
+                    self.initialFilePersistence = nil
+                    self.initialImage = nil
+                    if action != .deleteOnly {
+                        let renamed = self.applyDeferredInitialRenameIfNeeded()
+                        if !renamed { persistenceToken.finish(succeeded: false) }
+                        completion(renamed)
+                    } else {
                         completion(true)
-                    } catch {
-                        self.presentError(title: "Failed to save image", message: error.localizedDescription)
-                        completion(false)
                     }
                 }
             } catch {
                 await MainActor.run {
+                    persistenceToken.finish(succeeded: false)
                     self.initialFilePersistence = nil
                     self.presentError(title: "Failed to save image", message: error.localizedDescription)
                     completion(false)
                 }
             }
         }
-    }
-
-    private func reconcileInitialFileWriteIfNeeded(writtenURL: URL) throws {
-        if let initialFileReadyURL {
-            fileURL = initialFileReadyURL
-            return
-        }
-
-        if writtenURL != fileURL {
-            try FileManager.default.moveItem(at: writtenURL, to: fileURL)
-        } else {
-            fileURL = writtenURL
-        }
-
-        initialFileReadyURL = fileURL
-        initialFilePersistence = nil
-        initialImage = nil
     }
 
     // MARK: - Completion
@@ -657,7 +1017,7 @@ final class ScreenshotWorkflowController {
         }
         if isWaitingForInitialFilePersistence {
             isFinalActionInProgress = true
-            waitForInitialFilePersistence { [weak self] ready in
+            waitForInitialFilePersistence(for: action) { [weak self] ready in
                 guard let self else { return }
                 self.isFinalActionInProgress = false
                 guard ready else { return }
@@ -666,52 +1026,252 @@ final class ScreenshotWorkflowController {
             return
         }
         isFinalActionInProgress = true
+        if action == .deleteOnly {
+            if hasUnpersistedInitialCapture {
+                guard deleteConfirmer() else {
+                    isFinalActionInProgress = false
+                    return
+                }
+                // Never wrote a file to disk: do not overwrite or delete any intervening file.
+                initialImage = nil
+                removeBackupIfNeeded()
+                closeInputControllers()
+                clearPendingEditorState()
+                finishWorkflow()
+                return
+            }
+            guard deleteConfirmer() && deleteSourceFileAndBackup(closeIfSourceChanged: true) else {
+                isFinalActionInProgress = false
+                return
+            }
+            closeInputControllers()
+            clearPendingEditorState()
+            finishWorkflow()
+            return
+        }
+        if action == .copyAndDelete, hasUnpersistedInitialCapture {
+            finishUnpersistedCopyAndDelete(note: note)
+            return
+        }
         guard retryInitialCapturePersistenceIfNeeded(),
-              action == .deleteOnly
-                ? deleteConfirmer() && deleteSourceFileAndBackup()
-                : finishInputAction(action, note: note) else {
+              applyDeferredInitialRenameIfNeeded() else {
             isFinalActionInProgress = false
             return
         }
-        closeInputControllers()
-        clearPendingEditorState()
-        finishWorkflow()
+        finishInputAction(action, note: note)
+    }
+
+    /// Handles Copy+Delete for an initial capture whose disk write failed,
+    /// copying the in-memory image (plus any edits/note) without writing or
+    /// deleting anything at `fileURL`.
+    private func finishUnpersistedCopyAndDelete(note: String?) {
+        let imageToCopy: NSImage?
+        if let pending = takePendingEditorImage() {
+            guard let output = prepareOutput(image: pending.image,
+                                             editorState: pending.editorState,
+                                             editorStateSnapshot: pending.editorStateSnapshot,
+                                             note: note,
+                                             requireNoteRendering: true) else {
+                isFinalActionInProgress = false
+                return
+            }
+            imageToCopy = output.image
+        } else if let base = loadNoteBaseImage() {
+            if let preparedNote = note.flatMap(WorkflowNoteRenderer.prepareNoteText) {
+                guard let burned = WorkflowNoteRenderer.burn(note: preparedNote, into: base, keepingLineBreaks: true) else {
+                    presentError(title: "Failed to apply note", message: "Could not render the note text.")
+                    isFinalActionInProgress = false
+                    return
+                }
+                imageToCopy = burned
+            } else {
+                imageToCopy = base
+            }
+        } else {
+            isFinalActionInProgress = false
+            return
+        }
+
+        copyScreenshotForDeletionOffMain(imageToCopy,
+                                         preloadedFileImage: imageToCopy,
+                                         noteText: note) { [weak self] copied, _ in
+            guard let self else { return }
+            guard copied else {
+                self.isFinalActionInProgress = false
+                return
+            }
+            self.initialImage = nil
+            self.removeBackupIfNeeded()
+            self.closeInputControllers()
+            self.clearPendingEditorState()
+            self.finishWorkflow()
+        }
     }
 
     /// Saves the pending edited image (or burns the note into the file on disk),
     /// then runs the save, copy or copy-and-delete effects.
-    private func finishInputAction(_ action: ScreenshotFinalAction, note: String?) -> Bool {
-        if let image = takePendingImage() {
-            guard let output = prepareOutput(image: image, editorState: pendingEditorState,
-                                             note: note, requireNoteRendering: true),
-                  persistImageIfNeeded(output.image, for: action, baselinePNG: output.baselinePNG,
-                                       prompt: output.prompt, editorState: output.editorState) else { return false }
-        } else if let note, !applyNoteIfNeeded(note) {
-            return false
+    private func finishInputAction(_ action: ScreenshotFinalAction, note: String?) {
+        let fail: () -> Void = { [weak self] in
+            self?.isFinalActionInProgress = false
         }
-        guard performFinalActionEffects(action, copyAndDeleteImage: nil) else { return false }
-        if action == .saveOnly || action == .copyAndSave { removeBackupIfNeeded() }
-        return true
+        let finishAfterPersist: (NSImage?, PreparedOutput?, PersistenceActivityTracker.Token?) -> Void = { [weak self] inMemoryImage, copyAndDeleteOutput, saveToken in
+            guard let self else { return }
+            self.performFinalActionEffectsOffMain(action,
+                                                  copyAndDeleteOutput: copyAndDeleteOutput,
+                                                  preloadedFileImage: inMemoryImage ?? self.currentOnDiskPreloadedImage,
+                                                  noteText: note,
+                                                  saveToken: saveToken) { [weak self] ok in
+                guard let self else { return }
+                guard ok else {
+                    self.isFinalActionInProgress = false
+                    return
+                }
+                if action == .saveOnly || action == .copyAndSave {
+                    self.removeBackupIfNeeded()
+                }
+                self.closeInputControllers()
+                self.clearPendingEditorState()
+                self.finishWorkflow()
+            }
+        }
+
+        if let pending = takePendingEditorImage() {
+            guard let output = prepareOutput(image: pending.image,
+                                             editorState: pending.editorState,
+                                             editorStateSnapshot: pending.editorStateSnapshot,
+                                             note: note,
+                                             requireNoteRendering: true) else {
+                fail()
+                return
+            }
+            switch action {
+            case .saveOnly, .copyAndSave:
+                saveImageOffMain(output.image,
+                                 baselinePNG: nil,
+                                 baselineImage: output.baselineImage,
+                                 prompt: output.prompt,
+                                 editorState: output.editorState,
+                                 editorStateSnapshot: output.editorStateSnapshot,
+                                 errorTitle: "Failed to save image",
+                                 onSuccess: { token in finishAfterPersist(output.image, nil, token) },
+                                 onFailure: fail)
+            case .copyAndDelete:
+                finishAfterPersist(nil, output, nil)
+            case .deleteOnly, .closeOnly:
+                finishAfterPersist(output.image, nil, nil)
+            }
+            return
+        }
+
+        let preparedNote = note.flatMap(WorkflowNoteRenderer.prepareNoteText)
+        if let preparedNote, preparedNote != burnedNoteText {
+            guard let baseImage = loadNoteBaseImage() else {
+                fail()
+                return
+            }
+            guard let updated = WorkflowNoteRenderer.burn(note: preparedNote, into: baseImage, keepingLineBreaks: true) else {
+                presentError(title: "Failed to apply note", message: "Could not render the note text.")
+                fail()
+                return
+            }
+
+            if action == .copyAndDelete {
+                let output = PreparedOutput(image: updated,
+                                            baselineImage: freshCaptureImage ?? baseImage,
+                                            prompt: preparedNote,
+                                            editorState: initialEditorState,
+                                            editorStateSnapshot: nil)
+                finishAfterPersist(nil, output, nil)
+                return
+            }
+
+            // When no recovered PNG bytes exist, snapshot the clean baseline image
+            // (freshCaptureImage for fresh captures, or the composited pre-note
+            // image) so PNG encoding happens off-main.
+            let baselineSource = freshCaptureImage ?? baseImage
+            saveImageOffMain(updated,
+                             baselinePNG: retainedCleanOriginalPNG,
+                             baselineImage: baselineSource,
+                             prompt: preparedNote,
+                             editorState: initialEditorState,
+                             editorStateSnapshot: nil,
+                             errorTitle: "Failed to apply note",
+                             onSuccess: { token in finishAfterPersist(updated, nil, token) },
+                             onFailure: fail)
+            return
+        }
+
+        if preparedNote == nil, (hadReopenedBurnedPrompt || !burnedNoteText.isEmpty) {
+            guard let cleanImage = loadNoteBaseImage() else {
+                fail()
+                return
+            }
+            switch action {
+            case .saveOnly, .copyAndSave:
+                saveImageOffMain(cleanImage,
+                                 baselinePNG: nil,
+                                 baselineImage: nil,
+                                 prompt: nil,
+                                 editorState: initialEditorState,
+                                 editorStateSnapshot: nil,
+                                 errorTitle: "Failed to save image",
+                                 onSuccess: { token in finishAfterPersist(cleanImage, nil, token) },
+                                 onFailure: fail)
+            case .copyAndDelete:
+                let output = PreparedOutput(image: cleanImage, baselineImage: nil, prompt: nil,
+                                            editorState: initialEditorState, editorStateSnapshot: nil)
+                finishAfterPersist(nil, output, nil)
+            case .deleteOnly, .closeOnly:
+                finishAfterPersist(nil, nil, nil)
+            }
+            return
+        }
+
+        finishAfterPersist(nil, nil, nil)
     }
 
-    private func takePendingImage() -> NSImage? {
-        guard let editor = editorController else { return pendingEditedImage }
-        let image = editor.currentCompositeImage()
-        pendingEditorState = editor.currentEditableState()
-        editor.dismissWithoutCompletion()
-        editorController = nil
-        return image
+    private func takePendingEditorImage() -> (image: NSImage, editorState: EditorCanvasState?, editorStateSnapshot: EditorStateSnapshot?)? {
+        if let editor = editorController {
+            let draft = editor.currentDraft()
+            pendingEditorDraft = draft
+            editor.dismissWithoutCompletion()
+            editorController = nil
+            let image = EditorImageRenderer.compositeImage(of: draft.drawing,
+                                                           croppingTo: EditorImageRenderer.exportBounds(of: draft.drawing))
+            return (image, nil, draft.makeStateSnapshot())
+        }
+        if let draft = pendingEditorDraft {
+            let image = EditorImageRenderer.compositeImage(of: draft.drawing,
+                                                           croppingTo: EditorImageRenderer.exportBounds(of: draft.drawing))
+            return (image, nil, draft.makeStateSnapshot())
+        }
+        if let image = pendingEditedImage {
+            return (image, pendingEditorState, nil)
+        }
+        return nil
     }
 
-    private func deleteSourceFileAndBackup() -> Bool {
+    private func deleteSourceFileAndBackup(closeIfSourceChanged: Bool = false,
+                                           onFailureBeforeAlert: (() -> Void)? = nil) -> Bool {
         if FileManager.default.fileExists(atPath: fileURL.path) {
-            do {
-                try removeFile(fileURL)
-            } catch {
-                presentError(
-                    title: "Couldn't delete screenshot",
-                    message: "The original file is still on disk. You can try again."
-                )
+            if fileVersion?.matches(fileURL) == true {
+                do {
+                    try removeFile(fileURL)
+                } catch {
+                    onFailureBeforeAlert?()
+                    presentError(
+                        title: "Couldn't delete screenshot",
+                        message: "The original file is still on disk. You can try again."
+                    )
+                    return false
+                }
+            } else if closeIfSourceChanged {
+                presentError(title: "Screenshot kept",
+                             message: "The file changed on disk. Zoomies will close this screenshot and leave the file in place.")
+            } else {
+                onFailureBeforeAlert?()
+                presentError(title: "Couldn't delete screenshot",
+                             message: "The screenshot changed on disk and was left in place.")
                 return false
             }
         }
@@ -723,41 +1283,12 @@ final class ScreenshotWorkflowController {
 
     // MARK: - Note rendering
 
-    @discardableResult
-    private func applyNoteIfNeeded(_ rawText: String) -> Bool {
-        guard let preparedNote = WorkflowNoteRenderer.prepareNoteText(rawText) else { return true }
-
-        if preparedNote == burnedNoteText {
-            return true
-        }
-
-        ensureBackupExists()
-
-        // Prefer the recovered clean original so re-saving a reopened Zoomies PNG
-        // never bakes a note on top of an already-burned image.
-        guard let image = loadNoteBaseImage() else { return false }
-        guard let updated = WorkflowNoteRenderer.burn(note: preparedNote, into: image) else {
-            presentError(title: "Failed to apply note", message: "Could not render the note text.")
-            return false
-        }
-
-        // Editor-state-only reopens have no recovered clean original; fall back
-        // to the composited pre-note image so the prompt still embeds and
-        // round-trips instead of being silently dropped.
-        let baseline = cleanOriginalPNG ?? ImageEncoding.pngData(from: image)
-        guard encodeAndWriteImage(updated,
-                                  baselinePNG: baseline,
-                                  prompt: preparedNote,
-                                  editorState: initialEditorState,
-                                  errorTitle: "Failed to apply note") else {
-            return false
-        }
-        burnedNoteText = preparedNote
-        return true
-    }
-
     private func loadNoteBaseImage() -> NSImage? {
-        guard let base = initialImage ?? NSImage(contentsOf: fileURL) else {
+        let base = initialImage
+            ?? retainedCleanOriginalPNG.flatMap { ImageSafety.loadImageIfSafe($0, limits: safetyLimits) }
+            ?? freshCaptureImage
+            ?? NSImage(contentsOf: fileURL)
+        guard let base else {
             presentError(title: "Failed to apply note", message: "Could not read the screenshot image.")
             return nil
         }
@@ -779,33 +1310,45 @@ final class ScreenshotWorkflowController {
                                                   croppingTo: EditorImageRenderer.exportBounds(of: drawing))
     }
 
-    private func persistImageIfNeeded(_ image: NSImage?,
-                                      for action: ScreenshotFinalAction,
-                                      baselinePNG: Data?,
-                                      prompt: String?,
-                                      editorState: EditorCanvasState?) -> Bool {
-        guard let image else { return true }
-
+    private func performFinalActionEffectsOffMain(_ action: ScreenshotFinalAction,
+                                                  copyAndDeleteOutput: PreparedOutput?,
+                                                  preloadedFileImage: NSImage?,
+                                                  noteText: String?,
+                                                  saveToken: PersistenceActivityTracker.Token?,
+                                                  completion: @escaping (Bool) -> Void) {
         switch action {
-        case .saveOnly, .copyAndSave, .copyAndDelete:
-            return saveEditedImage(image, baselinePNG: baselinePNG, prompt: prompt, editorState: editorState)
-        case .deleteOnly, .closeOnly:
-            return true
+        case .saveOnly:
+            completion(true)
+        case .copyAndSave:
+            completion(copySavedScreenshot(
+                preloadedImage: preloadedFileImage,
+                onFailureBeforeAlert: { saveToken?.finish(succeeded: false) }
+            ))
+        case .copyAndDelete:
+            copyScreenshotForDeletionOffMain(copyAndDeleteOutput?.image,
+                                             preloadedFileImage: preloadedFileImage,
+                                             noteText: noteText,
+                                             metadata: copyAndDeleteOutput) { [weak self] copied, copyToken in
+                guard let self else { return }
+                guard copied else {
+                    completion(false)
+                    return
+                }
+                completion(self.deleteSourceFileAndBackup(onFailureBeforeAlert: {
+                    copyToken?.finish(succeeded: false)
+                }))
+            }
+        case .deleteOnly:
+            completion(deleteSourceFileAndBackup(closeIfSourceChanged: true))
+        case .closeOnly:
+            completion(false)
         }
     }
 
-    private func performFinalActionEffects(_ action: ScreenshotFinalAction, copyAndDeleteImage: NSImage?) -> Bool {
-        switch action {
-        case .saveOnly: return true
-        case .copyAndSave: return copySavedScreenshot()
-        case .copyAndDelete: return copyScreenshotForDeletion(copyAndDeleteImage) && deleteSourceFileAndBackup()
-        case .deleteOnly: return deleteSourceFileAndBackup()
-        case .closeOnly: return false
-        }
-    }
-
-    private func copySavedScreenshot() -> Bool {
-        guard clipboardService.copyFile(at: fileURL, useCache: false) != nil else {
+    private func copySavedScreenshot(preloadedImage: NSImage? = nil,
+                                     onFailureBeforeAlert: (() -> Void)? = nil) -> Bool {
+        guard clipboardService.copyFile(at: fileURL, useCache: false, preloadedImage: preloadedImage) != nil else {
+            onFailureBeforeAlert?()
             presentError(title: "Copy failed",
                          message: "Zoomies couldn't copy the screenshot to the clipboard, but your save was kept. You can try Copy + Save again.")
             return false
@@ -813,42 +1356,140 @@ final class ScreenshotWorkflowController {
         return true
     }
 
-    private func copyScreenshotForDeletion(_ image: NSImage?) -> Bool {
-        if let published = publishedCopyAndDeleteURL,
-           FileManager.default.fileExists(atPath: published.path) { return true }
-        let published: URL?
-        if let image {
-            published = clipboardService.copyImageAsFile(image, fileName: fileURL.lastPathComponent)
-        } else {
-            published = clipboardService.copyFile(at: fileURL, useCache: true)
+    private func copyScreenshotForDeletionOffMain(_ image: NSImage?,
+                                                  preloadedFileImage: NSImage?,
+                                                  noteText: String?,
+                                                  metadata: PreparedOutput? = nil,
+                                                  completion: @escaping (Bool, PersistenceActivityTracker.Token?) -> Void) {
+        let sourceURL = fileURL
+        let sourceVersion = fileVersion
+        let inMemoryOnly = hasUnpersistedInitialCapture
+        let copyError = "Zoomies couldn’t copy the screenshot to the clipboard, so the original file was left in place. You can try Copy + Delete again."
+        guard inMemoryOnly || sourceVersion?.matches(sourceURL) == true else {
+            presentError(title: "Copy failed", message: "The screenshot changed on disk and was left in place.")
+            completion(false, nil)
+            return
         }
-        guard let published else {
-            presentError(title: "Copy failed",
-                         message: "Zoomies couldn’t copy the screenshot to the clipboard, so the original file was left in place. You can try Copy + Delete again.")
-            return false
+
+        let fingerprint = PublishedCopyAndDelete.Fingerprint(
+            sourceURL: sourceURL.standardizedFileURL,
+            noteText: noteText.flatMap(WorkflowNoteRenderer.prepareNoteText),
+            editorRevision: editorRevision
+        )
+        let clipboard = clipboardService
+        if let published = publishedCopyAndDelete,
+           published.fingerprint == fingerprint,
+           published.cachedVersion.matches(published.url) {
+            if clipboard.pasteboardChangeCount == published.changeCount {
+                completion(true, nil)
+                return
+            }
+            if clipboard.publishFileURL(published.url, preloadedImage: published.preloadedImage) != nil,
+               published.cachedVersion.matches(published.url) {
+                publishedCopyAndDelete = PublishedCopyAndDelete(
+                    url: published.url,
+                    cachedVersion: published.cachedVersion,
+                    changeCount: clipboard.pasteboardChangeCount,
+                    preloadedImage: published.preloadedImage,
+                    fingerprint: fingerprint
+                )
+                completion(true, nil)
+                return
+            }
+            presentError(title: "Copy failed", message: copyError)
+            completion(false, nil)
+            return
         }
-        publishedCopyAndDeleteURL = published
-        return true
+
+        let snapshot = image.flatMap(ImageEncoding.snapshotCGImage(from:))
+        guard image == nil || snapshot != nil else {
+            presentError(title: "Copy failed", message: copyError)
+            completion(false, nil)
+            return
+        }
+        let preloadedImage = image ?? preloadedFileImage
+        let baselineSnapshot = metadata?.baselineImage.flatMap(ImageEncoding.snapshotCGImage(from:))
+        let prompt = metadata?.prompt
+        let editorState = metadata?.editorState
+        let editorStateSnapshot = metadata?.editorStateSnapshot
+        let limits = safetyLimits
+        let persistenceToken = persistenceTracker.begin()
+        runInBackground { [weak self] in
+            let cachedURL: URL?
+            if let snapshot {
+                let baselineProvider: (() -> Data?)? = baselineSnapshot.map { base in
+                    { ImageEncoding.pngData(from: base.cgImage, pointSize: base.pointSize) }
+                }
+                let encoded = WorkflowImagePersistenceLogic.encodedImageData(
+                    from: snapshot.cgImage, pointSize: snapshot.pointSize, originalURL: sourceURL,
+                    cleanOriginalPNGProvider: baselineProvider,
+                    prompt: prompt, editorState: editorState ?? editorStateSnapshot?.buildState(),
+                    limits: limits, uniqueURL: { name, directory in directory.appendingPathComponent(name) }
+                )
+                cachedURL = encoded.flatMap { clipboard.cachePNGDataForClipboard($0.data, fileName: sourceURL.lastPathComponent) }
+            } else {
+                cachedURL = clipboard.cacheFileForClipboard(at: sourceURL)
+            }
+            let cachedVersion = cachedURL.flatMap(WorkflowFileVersion.init(at:))
+            self?.deliverOnMain {
+                defer { persistenceToken.finish(succeeded: true) }
+                guard let self, !self.hasFinished else {
+                    persistenceToken.finish(succeeded: cachedVersion != nil)
+                    return
+                }
+                guard inMemoryOnly || sourceVersion?.matches(sourceURL) == true else {
+                    persistenceToken.finish(succeeded: false)
+                    self.presentError(title: "Copy failed", message: "The screenshot changed on disk and was left in place.")
+                    completion(false, persistenceToken)
+                    return
+                }
+                guard let cachedURL, let cachedVersion,
+                      cachedVersion.matches(cachedURL),
+                      let published = clipboard.publishFileURL(cachedURL, preloadedImage: preloadedImage),
+                      cachedVersion.matches(cachedURL) else {
+                    persistenceToken.finish(succeeded: false)
+                    self.presentError(title: "Copy failed", message: copyError)
+                    completion(false, persistenceToken)
+                    return
+                }
+                self.publishedCopyAndDelete = PublishedCopyAndDelete(
+                    url: published,
+                    cachedVersion: cachedVersion,
+                    changeCount: clipboard.pasteboardChangeCount,
+                    preloadedImage: preloadedImage,
+                    fingerprint: fingerprint
+                )
+                completion(true, persistenceToken)
+            }
+        }
     }
 
     private func restoreOriginalFromBackupIfAvailable() -> Bool {
-        let originalURL = backupOriginalURL ?? fileURL
-        let backupURL = backupService.backupURL(forOriginalURL: originalURL)
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: backupURL.path) else { return true }
+        guard hasCreatedBackup, lastSavedImage != nil, let originalURL = backupOriginalURL else { return true }
+        let isSamePath = fileURL.standardizedFileURL == originalURL.standardizedFileURL
 
         do {
-            if fm.fileExists(atPath: fileURL.path), fileURL != originalURL {
-                // If format conversion changed the output URL (e.g. a non-PNG
-                // original rewritten to .png), remove the converted file before
-                // restoring the original.
-                try? fm.removeItem(at: fileURL)
+            guard let restoredURL = try backupService.restoreBackup(
+                forOriginalURL: originalURL,
+                replacingVersion: isSamePath ? fileVersion : nil
+            ) else {
+                return true
             }
-            if fm.fileExists(atPath: originalURL.path) {
-                try fm.removeItem(at: originalURL)
+            // Only remove a converted output if it still matches the write we made.
+            if !isSamePath,
+               fileURL.standardizedFileURL != restoredURL.standardizedFileURL,
+               fileVersion?.matches(fileURL) == true {
+                do {
+                    try removeFile(fileURL)
+                } catch let error as CocoaError where error.code == .fileNoSuchFile {
+                    // The output was already removed.
+                } catch {
+                    presentError(title: "Couldn't remove edited file",
+                                 message: "Restored \(restoredURL.lastPathComponent), but Zoomies couldn't remove \(fileURL.lastPathComponent).")
+                }
             }
-            try fm.copyItem(at: backupURL, to: originalURL)
-            fileURL = originalURL
+            fileURL = restoredURL
+            lastSavedImage = nil
             return true
         } catch {
             presentError(title: "Failed to restore original", message: error.localizedDescription)
@@ -856,8 +1497,20 @@ final class ScreenshotWorkflowController {
         }
     }
 
+    private var hasUnsavedEdits: Bool {
+        if pendingEditorDraft != nil || pendingEditedImage != nil || editorController != nil || hasCreatedBackup {
+            return true
+        }
+        let currentNote = WorkflowNoteRenderer.prepareNoteText(noteController?.text ?? pendingNoteText)
+        let initialNote = WorkflowNoteRenderer.prepareNoteText(initialReopenedPrompt)
+        return currentNote != initialNote
+    }
+
     private func closeWorkflowWithoutDeleting() {
         guard !hasFinished, !isFinalActionInProgress else { return }
+        if settingsStore.settings.confirmBeforeClosing, hasUnsavedEdits {
+            guard closeConfirmer() else { return }
+        }
         isFinalActionInProgress = true
 
         // Cancel/close semantics for "reopen" flow: close panels without deleting the file.
@@ -883,8 +1536,10 @@ final class ScreenshotWorkflowController {
     }
 
     private func clearPendingEditorState() {
+        pendingEditorDraft = nil
         pendingEditedImage = nil
         pendingEditorState = nil
+        lastSavedImage = nil
         burnedNoteText = ""
     }
 

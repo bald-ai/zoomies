@@ -29,9 +29,21 @@ final class ScreenshotService: NSObject {
         let scale: CGFloat
     }
 
+    struct PersistedCapture: Sendable {
+        let url: URL
+        let version: WorkflowFileVersion?
+
+        init(url: URL) {
+            self.url = url
+            self.version = WorkflowFileVersion(at: url)
+        }
+    }
+
     private struct PreparedCaptureSave {
         let image: NSImage
+        let proposedName: String
         let targetURL: URL
+        let directory: URL
         let currentCounter: Int
     }
 
@@ -45,6 +57,7 @@ final class ScreenshotService: NSObject {
     private let errorPresenter: (String, String) -> Void
     private let captureScreen: (CaptureMode) throws -> ScreenSnapshot?
     private let regionCapture: ((CGRect, ScreenSnapshot) async throws -> CGImage)?
+    private let beforeInitialWriteClaim: ((URL) throws -> Void)?
 
     private let fileManager: FileManager
     private let desktopDirectory: URL
@@ -52,6 +65,7 @@ final class ScreenshotService: NSObject {
 
     private var activeWorkflow: ScreenshotWorkflowController?
     private var isCaptureInProgress = false
+    let persistenceTracker = PersistenceActivityTracker()
     @MainActor private var contentCache: CaptureContentCache<SCShareableContent>?
 
     init(settingsStore: SettingsStore,
@@ -65,7 +79,8 @@ final class ScreenshotService: NSObject {
          captureScreen: @escaping (CaptureMode) throws -> ScreenSnapshot? = ScreenshotService.currentCaptureScreen,
          regionCapture: ((CGRect, ScreenSnapshot) async throws -> CGImage)? = nil,
          workflowPresenter: @escaping (ScreenshotWorkflowController) -> Void = { $0.start() },
-         errorPresenter: @escaping (String, String) -> Void = { AlertPresenter.presentWarning(title: $0, message: $1) }) {
+         errorPresenter: @escaping (String, String) -> Void = { AlertPresenter.presentWarning(title: $0, message: $1) },
+         beforeInitialWriteClaim: ((URL) throws -> Void)? = nil) {
         self.settingsStore = settingsStore
         self.backupService = backupService
         self.clipboardService = clipboardService
@@ -76,6 +91,7 @@ final class ScreenshotService: NSObject {
         self.regionCapture = regionCapture
         self.workflowPresenter = workflowPresenter
         self.errorPresenter = errorPresenter
+        self.beforeInitialWriteClaim = beforeInitialWriteClaim
         self.fileManager = fileManager
 
         if let desktopDirectory {
@@ -130,19 +146,24 @@ final class ScreenshotService: NSObject {
     }
 
     /// Starts the rename/note flow for an already-saved image.
-    func beginPostCaptureFlow(forExistingFileAt url: URL, on screen: NSScreen? = nil, escapeKeyDeletesFile: Bool = true) {
+    func beginPostCaptureFlow(forExistingFileAt url: URL,
+                              preloadedMetadata: WorkflowReopenMetadata? = nil,
+                              on screen: NSScreen? = nil,
+                              escapeKeyDeletesFile: Bool = true) {
         beginPostCaptureFlow(forExistingFileAt: url,
                              initialImage: nil,
                              initialFilePersistence: nil,
                              initialScreenshotCounter: nil,
+                             preloadedMetadata: preloadedMetadata,
                              on: screen,
                              escapeKeyDeletesFile: escapeKeyDeletesFile)
     }
 
     func beginPostCaptureFlow(forExistingFileAt url: URL,
                               initialImage: NSImage? = nil,
-                              initialFilePersistence: Task<URL, Error>? = nil,
+                              initialFilePersistence: Task<PersistedCapture, Error>? = nil,
                               initialScreenshotCounter: Int? = nil,
+                              preloadedMetadata: WorkflowReopenMetadata? = nil,
                               on screen: NSScreen? = nil,
                               escapeKeyDeletesFile: Bool = true) {
         if !Thread.isMainThread {
@@ -151,6 +172,7 @@ final class ScreenshotService: NSObject {
                                            initialImage: initialImage,
                                            initialFilePersistence: initialFilePersistence,
                                            initialScreenshotCounter: initialScreenshotCounter,
+                                           preloadedMetadata: preloadedMetadata,
                                            on: screen,
                                            escapeKeyDeletesFile: escapeKeyDeletesFile)
             }
@@ -159,7 +181,15 @@ final class ScreenshotService: NSObject {
 
         guard activeWorkflow == nil else { return }
 
-        if initialImage == nil {
+        if let preloadedMetadata {
+            if preloadedMetadata.outerImageIsUnsafe {
+                presentError(
+                    title: "Image is too large",
+                    message: "This image is too large to open safely."
+                )
+                return
+            }
+        } else if initialImage == nil {
             switch ImageSafety.inspectFile(at: url) {
             case .tooLarge:
                 presentError(
@@ -177,11 +207,13 @@ final class ScreenshotService: NSObject {
             initialImage: initialImage,
             initialFilePersistence: initialFilePersistence,
             initialScreenshotCounter: initialScreenshotCounter,
+            preloadedMetadata: preloadedMetadata,
             settingsStore: settingsStore,
             clipboardService: clipboardService,
             backupService: backupService,
             sourceScreen: screen,
-            escapeKeyDeletesFile: escapeKeyDeletesFile
+            escapeKeyDeletesFile: escapeKeyDeletesFile,
+            persistenceTracker: persistenceTracker
         )
 
         workflow.onFinish = { [weak self] in
@@ -196,11 +228,20 @@ final class ScreenshotService: NSObject {
         isCaptureInProgress || activeWorkflow != nil
     }
 
+    var hasInFlightPersistence: Bool {
+        persistenceTracker.hasActiveOperations
+    }
+
+    @MainActor
+    func waitForInFlightPersistence(completion: @escaping @MainActor (Bool) -> Void) -> Bool {
+        persistenceTracker.waitForActiveOperations(completion)
+    }
+
     /// Saves an arbitrary image to the Desktop using the current settings
     /// (maxWidth, filename template) and returns the resulting URL.
     func saveImageToDesktop(_ image: NSImage) throws -> URL {
         let prepared = try prepareCaptureSave(for: image)
-        return try persistPreparedCapture(prepared)
+        return try persistPreparedCapture(prepared).url
     }
 
     // MARK: - Capture pipeline
@@ -397,25 +438,22 @@ final class ScreenshotService: NSObject {
 
         let currentCounter = settings.screenshotCounter
         let baseName = ScreenshotFilename.make(date: now(), counter: currentCounter)
+        let proposedName = (baseName.isEmpty ? "Screenshot" : baseName) + ".png"
 
         try fileManager.createDirectory(at: desktopDirectory, withIntermediateDirectories: true)
         let targetURL = uniqueScreenshotURL(in: desktopDirectory, baseName: baseName)
         return PreparedCaptureSave(image: finalImage,
+                                   proposedName: proposedName,
                                    targetURL: targetURL,
+                                   directory: desktopDirectory,
                                    currentCounter: currentCounter)
     }
 
-    private func makeInitialFilePersistenceTask(for preparedSave: PreparedCaptureSave) -> Task<URL, Error> {
-        return Task { [weak self] in
-            try await withCheckedThrowingContinuation { continuation in
-                guard let self else {
-                    continuation.resume(throwing: NSError(domain: "ScreenshotService",
-                                                          code: -10,
-                                                          userInfo: [NSLocalizedDescriptionKey: "Screenshot service was released before save completed."]))
-                    return
-                }
-
-                self.capturePersistenceQueue.async { [weak self] in
+    private func makeInitialFilePersistenceTask(for preparedSave: PreparedCaptureSave) -> Task<PersistedCapture, Error> {
+        let persistenceToken = persistenceTracker.begin()
+        return Task { @MainActor [weak self] in
+            do {
+                let saved: PersistedCapture = try await withCheckedThrowingContinuation { continuation in
                     guard let self else {
                         continuation.resume(throwing: NSError(domain: "ScreenshotService",
                                                               code: -10,
@@ -423,27 +461,49 @@ final class ScreenshotService: NSObject {
                         return
                     }
 
-                    do {
-                        let writtenURL = try self.persistPreparedCapture(preparedSave)
-                        continuation.resume(returning: writtenURL)
-                    } catch {
-                        continuation.resume(throwing: error)
+                    self.capturePersistenceQueue.async { [weak self] in
+                        guard let self else {
+                            continuation.resume(throwing: NSError(domain: "ScreenshotService",
+                                                                  code: -10,
+                                                                  userInfo: [NSLocalizedDescriptionKey: "Screenshot service was released before save completed."]))
+                            return
+                        }
+
+                        do {
+                            let saved = try self.persistPreparedCapture(preparedSave)
+                            continuation.resume(returning: saved)
+                        } catch {
+                            continuation.resume(throwing: error)
+                        }
                     }
                 }
+                persistenceToken.finish(succeeded: true)
+                return saved
+            } catch {
+                persistenceToken.finish(succeeded: false)
+                throw error
             }
         }
     }
 
-    private func persistPreparedCapture(_ preparedSave: PreparedCaptureSave) throws -> URL {
+    private func persistPreparedCapture(_ preparedSave: PreparedCaptureSave) throws -> PersistedCapture {
         guard let data = ImageEncoding.pngData(from: preparedSave.image) else {
             throw NSError(domain: "ScreenshotService",
                           code: -1,
                           userInfo: [NSLocalizedDescriptionKey: "Failed to encode PNG data."])
         }
 
-        try data.write(to: preparedSave.targetURL, options: .atomic)
+        let writtenURL = try UniqueFileURLLogic.writeUniqueFile(
+            data,
+            proposedName: preparedSave.proposedName,
+            preferredURL: preparedSave.targetURL,
+            in: preparedSave.directory,
+            fileManager: fileManager,
+            beforeClaim: beforeInitialWriteClaim
+        )
+        let saved = PersistedCapture(url: writtenURL)
         advanceScreenshotCounter(afterWritingCounter: preparedSave.currentCounter)
-        return preparedSave.targetURL
+        return saved
     }
 
     private func advanceScreenshotCounter(afterWritingCounter currentCounter: Int) {

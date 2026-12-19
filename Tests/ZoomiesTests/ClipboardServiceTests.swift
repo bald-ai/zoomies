@@ -199,4 +199,118 @@ final class ClipboardServiceTests: XCTestCase {
         let cached = try FileManager.default.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil)
         XCTAssertTrue(cached.isEmpty)
     }
+
+    func testCopyFileWithPreloadedImagePublishesInMemoryImageWithoutDecodingFromDisk() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let cache = root.appendingPathComponent("clipboard", isDirectory: true)
+        // File contains non-image bytes so NSImage(contentsOf:) would return nil
+        // if it attempted to decode from disk.
+        let file = root.appendingPathComponent("shot.png")
+        try Data("not-decoded-from-disk".utf8).write(to: file, options: .atomic)
+        let inMemory = TestSupport.solidImage(width: 40, height: 20, color: .systemGreen)
+
+        var publishedObjects: [any NSPasteboardWriting] = []
+        let service = ClipboardService(fileManager: .default,
+                                       cacheDirectory: cache,
+                                       pasteboardWriter: { objects in
+                                           publishedObjects = objects
+                                           return true
+                                       })
+
+        XCTAssertEqual(service.copyFile(at: file, useCache: false, preloadedImage: inMemory), file)
+        XCTAssertEqual(publishedObjects.count, 2)
+        XCTAssertEqual(publishedObjects[0] as? URL, file)
+        XCTAssertTrue((publishedObjects[1] as? NSImage) === inMemory)
+    }
+
+    func testCopyFileSkipsImageDecodeForKnownNonImageExtensions() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let cache = root.appendingPathComponent("clipboard", isDirectory: true)
+        // Even if a .mp4/.mov/.m4v file contained valid PNG bytes, known video
+        // extensions must skip NSImage(contentsOf:) and publish only the URL.
+        let pngBytes = try TestSupport.solidImagePNGData(width: 20, height: 10)
+        for ext in ["mp4", "mov", "m4v"] {
+            let video = root.appendingPathComponent("clip.\(ext)")
+            try pngBytes.write(to: video, options: .atomic)
+            var publishedObjects: [any NSPasteboardWriting] = []
+            let service = ClipboardService(fileManager: .default,
+                                           cacheDirectory: cache,
+                                           pasteboardWriter: { objects in
+                                               publishedObjects = objects
+                                               return true
+                                           })
+            XCTAssertEqual(service.copyFile(at: video, useCache: false), video)
+            XCTAssertEqual(publishedObjects.count, 1, "Expected URL-only publication for .\(ext)")
+            XCTAssertEqual(publishedObjects[0] as? URL, video)
+        }
+    }
+
+    func testCacheAutoPrunesOldestEntriesBeyondCountLimitWhileKeepingNewest() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let cache = root.appendingPathComponent("clipboard", isDirectory: true)
+        let service = ClipboardService(fileManager: .default,
+                                       cacheDirectory: cache,
+                                       pasteboardWriter: { _ in true },
+                                       maxCachedFileCount: 3,
+                                       maxCachedBytes: 10 * 1024 * 1024)
+
+        var created: [URL] = []
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        for index in 1...5 {
+            let source = root.appendingPathComponent("item_\(index).mp4")
+            try Data("payload-\(index)".utf8).write(to: source, options: .atomic)
+            let cached = try XCTUnwrap(service.copyFile(at: source, useCache: true))
+            try FileManager.default.setAttributes(
+                [.modificationDate: baseDate.addingTimeInterval(TimeInterval(index * 10))],
+                ofItemAtPath: cached.path
+            )
+            created.append(cached)
+        }
+
+        let remaining = try FileManager.default.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil)
+            .map(\.lastPathComponent)
+            .sorted()
+        XCTAssertEqual(remaining, ["item_3.mp4", "item_4.mp4", "item_5.mp4"])
+    }
+
+    func testCacheAutoPrunesBeyondByteCapAndNeverDeletesJustWrittenFile() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let cache = root.appendingPathComponent("clipboard", isDirectory: true)
+        let service = ClipboardService(fileManager: .default,
+                                       cacheDirectory: cache,
+                                       pasteboardWriter: { _ in true },
+                                       maxCachedFileCount: 10,
+                                       maxCachedBytes: 1_000)
+
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        for index in 1...3 {
+            let source = root.appendingPathComponent("chunk_\(index).mp4")
+            try Data(repeating: UInt8(index), count: 400).write(to: source, options: .atomic)
+            let cached = try XCTUnwrap(service.copyFile(at: source, useCache: true))
+            try FileManager.default.setAttributes(
+                [.modificationDate: baseDate.addingTimeInterval(TimeInterval(index * 10))],
+                ofItemAtPath: cached.path
+            )
+        }
+
+        // 3 * 400 = 1200 > 1000, so chunk_1 must have been evicted leaving chunk_2 and chunk_3 (800 bytes).
+        var remaining = try FileManager.default.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil)
+            .map(\.lastPathComponent)
+            .sorted()
+        XCTAssertEqual(remaining, ["chunk_2.mp4", "chunk_3.mp4"])
+
+        // A single file larger than maxCachedBytes must evict older entries but NEVER delete itself.
+        let huge = root.appendingPathComponent("huge.mp4")
+        try Data(repeating: 0xAB, count: 1_500).write(to: huge, options: .atomic)
+        let hugeCached = try XCTUnwrap(service.copyFile(at: huge, useCache: true))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: hugeCached.path))
+        remaining = try FileManager.default.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil)
+            .map(\.lastPathComponent)
+            .sorted()
+        XCTAssertEqual(remaining, ["huge.mp4"])
+    }
 }

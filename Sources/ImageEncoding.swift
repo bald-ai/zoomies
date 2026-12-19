@@ -10,6 +10,30 @@ enum ImageEncoding {
         return bitmap.representation(using: .png, properties: [:])
     }
 
+    /// Encodes an immutable `CGImage` to PNG bytes without touching `NSImage`.
+    /// Safe to call from a background queue once the `CGImage` has been
+    /// snapshotted on the main thread.
+    static func pngData(from cgImage: CGImage, pointSize: NSSize? = nil) -> Data? {
+        let bitmap = NSBitmapImageRep(cgImage: cgImage)
+        if let pointSize, pointSize.width > 0, pointSize.height > 0 {
+            bitmap.size = pointSize
+        }
+        return bitmap.representation(using: .png, properties: [:])
+    }
+
+    /// Snapshots an `NSImage` into an immutable `(CGImage, NSSize)` pair on the
+    /// calling thread so PNG encoding can run safely off the main thread.
+    static func snapshotCGImage(from image: NSImage) -> (cgImage: CGImage, pointSize: NSSize)? {
+        if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            return (cgImage, image.size)
+        }
+        guard let bitmap = renderBitmap(from: image),
+              let cgImage = bitmap.cgImage else {
+            return nil
+        }
+        return (cgImage, bitmap.size)
+    }
+
     static func bitmapRepresentation(from image: NSImage) -> NSBitmapImageRep? {
         if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
             let bitmap = NSBitmapImageRep(cgImage: cgImage)

@@ -18,6 +18,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var backupService: BackupService!
     private var screenshotSoundPlayer: ScreenshotSoundPlayer!
     private let finderSelectionLookup = FinderSelectionLookupCoordinator()
+    private let terminationWaitTimeout: TimeInterval
+    private var isWaitingForTermination = false
 
     struct Services {
         let backup: BackupService
@@ -49,11 +51,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     init(settingsStore: SettingsStore,
          makeServices: @escaping @MainActor (SettingsStore) -> Services = AppDelegate.makeNativeServices,
          presentation: Presentation = Presentation(),
-         finderSelection: @escaping FinderSelectionLookupCoordinator.SelectionRunner = { try FinderSelectionService.selection() }) {
+         finderSelection: @escaping FinderSelectionLookupCoordinator.SelectionRunner = { try FinderSelectionService.selection() },
+         terminationWaitTimeout: TimeInterval = 10) {
         self.settingsStore = settingsStore
         self.makeServices = makeServices
         self.presentation = presentation
         self.finderSelection = finderSelection
+        self.terminationWaitTimeout = terminationWaitTimeout
         super.init()
     }
 
@@ -81,7 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         area: { [unowned self] in screenshotService.captureArea() },
         fullScreen: { [unowned self] in screenshotService.captureFullScreen() },
         reopenFinder: { [unowned self] in
-            finderSelectionLookup.requestSelection(runSelection: finderSelection) { [weak self] in self?.handleFinderSelectionResult($0) }
+            finderSelectionLookup.requestReopen(runSelection: finderSelection) { [weak self] in self?.handleFinderReopen($0) }
         },
         scratchpad: { [unowned self] in scratchpadService.open() },
         startRecording: { [unowned self] in recordingService.start(frameRate: settingsStore.settings.recordingFrameRate) },
@@ -152,15 +156,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard recordingService.isBusyForUserCommands else {
-            return .terminateNow
+        guard !isWaitingForTermination else { return .terminateLater }
+
+        var pendingSteps = 0
+        var allStepsSucceeded = true
+        var replied = false
+        let replyOnce: @MainActor (Bool) -> Void = { [weak self, presentation] shouldTerminate in
+            guard !replied else { return }
+            replied = true
+            self?.isWaitingForTermination = false
+            presentation.terminationReply(shouldTerminate)
         }
-        // Request stop and let the recording finalize before quitting.
-        // The service bounds the wait so termination never hangs forever.
-        recordingService.stopForAppTermination { [presentation] in
-            presentation.terminationReply(true)
+        let registerMoreWork: @MainActor (@escaping @MainActor (Bool) -> Void) -> Int = { [weak self] completion in
+            self?.registerPersistenceWaiters(completion) ?? 0
+        }
+        @MainActor func stepCompleted(_ succeeded: Bool) {
+            guard !replied else { return }
+            allStepsSucceeded = allStepsSucceeded && succeeded
+            pendingSteps -= 1
+            guard pendingSteps == 0 else { return }
+
+            // Another workflow can submit a write while we wait for the first.
+            if allStepsSucceeded {
+                pendingSteps = registerMoreWork(stepCompleted)
+            }
+            if pendingSteps == 0 {
+                replyOnce(allStepsSucceeded)
+            }
+        }
+
+        pendingSteps = registerPersistenceWaiters(stepCompleted)
+        let needsRecordingStop = recordingService.isBusyForUserCommands
+        if needsRecordingStop { pendingSteps += 1 }
+        guard pendingSteps > 0 else { return .terminateNow }
+        isWaitingForTermination = true
+
+        if needsRecordingStop {
+            recordingService.stopForAppTermination { stepCompleted(true) }
+        }
+
+        // An unfinished write must be allowed to complete even if Quit times out.
+        DispatchQueue.main.asyncAfter(deadline: .now() + terminationWaitTimeout) {
+            MainActor.assumeIsolated {
+                replyOnce(false)
+            }
         }
         return .terminateLater
+    }
+
+    private func registerPersistenceWaiters(_ completion: @escaping @MainActor (Bool) -> Void) -> Int {
+        var count = 0
+        if screenshotService.waitForInFlightPersistence(completion: completion) { count += 1 }
+        if scratchpadService.waitForInFlightPersistence(completion: completion) { count += 1 }
+        if videoRenameController?.waitForInFlightPersistence(completion: completion) == true { count += 1 }
+        return count
     }
 
     private func presentSettingsRepairNoticeIfNeeded() {
@@ -225,10 +274,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Why quitting now would lose work, or nil when a restart is safe.
     private var restartBlocker: String? {
         if recordingService.isBusyForUserCommands { return "Stop the recording first, then try again." }
-        if screenshotService.isBusyForUserCommands || isVideoRenameBusy {
+        if screenshotService.isBusyForUserCommands || screenshotService.hasInFlightPersistence || isVideoRenameBusy {
             return "Finish or close the open screenshot or video first, then try again."
         }
-        if scratchpadService.presentedPanel != nil { return "Save or close the open note first, then try again." }
+        if scratchpadService.presentedPanel != nil || scratchpadService.hasInFlightPersistence {
+            return "Save or close the open note first, then try again."
+        }
         return nil
     }
 
@@ -244,10 +295,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.terminate(nil)
     }
 
-    private func handleFinderSelectionResult(_ result: Result<FinderSelectionService.Selection, Error>) {
-        switch FinderReopenLogic.resolve(result) {
+    private func handleFinderReopen(_ resolved: FinderReopenLogic.Resolved) {
+        switch resolved.decision {
+        case .open(let url) where resolved.fileVersion?.matches(url) == false,
+             .openNote(let url, _) where resolved.fileVersion?.matches(url) == false:
+            presentError(title: FinderReopenLogic.selectionChangedTitle,
+                         message: FinderReopenLogic.selectionChangedMessage)
         case .open(let url):
-            screenshotService.beginPostCaptureFlow(forExistingFileAt: url, on: nil, escapeKeyDeletesFile: false)
+            screenshotService.beginPostCaptureFlow(forExistingFileAt: url,
+                                                   preloadedMetadata: resolved.workflowMetadata,
+                                                   on: nil,
+                                                   escapeKeyDeletesFile: false)
         case .openNote(let url, let document):
             scratchpadService.open(existing: url, document: document)
         case .warning(let title, let message, let settingsURL):

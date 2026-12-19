@@ -10,16 +10,32 @@ final class VideoRenameWorkflowController {
     typealias DeleteConfirmer = () -> Bool
 
     private var fileURL: URL
+    private var fileVersion: WorkflowFileVersion?
     private let settingsStore: SettingsStore
     private let clipboardService: ClipboardService
     private let errorPresenter: ErrorPresenter
     private let deleteConfirmer: DeleteConfirmer
     private let presentPanel: (RenamePanelController) -> Void
     private let removeFile: (URL) throws -> Void
+    private let runInBackground: (@escaping () -> Void) -> Void
+    private let deliverOnMain: (@escaping () -> Void) -> Void
 
     private var renameController: RenamePanelController?
     private var hasFinished = false
-    private var publishedCopyAndDeleteURL: URL?
+    private var isCopyAndDeleteInProgress = false {
+        didSet {
+            renameController?.setEditingEnabled(!isCopyAndDeleteInProgress && !hasFinished)
+        }
+    }
+    private struct PublishedCopyAndDelete {
+        let url: URL
+        let sourceURL: URL
+        let cachedVersion: WorkflowFileVersion
+        let changeCount: Int
+    }
+
+    private var publishedCopyAndDelete: PublishedCopyAndDelete?
+    private let persistenceTracker = PersistenceActivityTracker()
 
     /// Optional callback invoked once the flow has fully completed.
     var onFinish: (() -> Void)?
@@ -27,6 +43,13 @@ final class VideoRenameWorkflowController {
     /// True from `start()` until the flow finishes. AppDelegate gates new
     /// recordings, screenshots, scratchpad, and Finder-reopen work on this.
     var isBusyForUserCommands: Bool { !hasFinished }
+
+    var hasInFlightPersistence: Bool { persistenceTracker.hasActiveOperations }
+
+    @MainActor
+    func waitForInFlightPersistence(completion: @escaping @MainActor (Bool) -> Void) -> Bool {
+        persistenceTracker.waitForActiveOperations(completion)
+    }
 
     init(fileURL: URL,
          settingsStore: SettingsStore,
@@ -36,13 +59,22 @@ final class VideoRenameWorkflowController {
          },
          deleteConfirmer: DeleteConfirmer? = nil,
          removeFile: @escaping (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) },
-         presentPanel: @escaping (RenamePanelController) -> Void = { $0.show() }) {
+         presentPanel: @escaping (RenamePanelController) -> Void = { $0.show() },
+         runInBackground: @escaping (@escaping () -> Void) -> Void = { work in
+             DispatchQueue.global(qos: .userInitiated).async(execute: work)
+         },
+         deliverOnMain: @escaping (@escaping () -> Void) -> Void = { work in
+             DispatchQueue.main.async(execute: work)
+         }) {
         self.fileURL = fileURL
+        self.fileVersion = WorkflowFileVersion(at: fileURL)
         self.settingsStore = settingsStore
         self.clipboardService = clipboardService
         self.errorPresenter = errorPresenter
         self.removeFile = removeFile
         self.presentPanel = presentPanel
+        self.runInBackground = runInBackground
+        self.deliverOnMain = deliverOnMain
         let store = settingsStore
         self.deleteConfirmer = deleteConfirmer ?? {
             VideoRenameWorkflowController.defaultDeleteConfirmation(
@@ -99,11 +131,15 @@ final class VideoRenameWorkflowController {
     // MARK: - Rename handling
 
     func handleRenameAction(_ action: RenamePanelAction) {
-        guard !hasFinished else { return }
+        guard !hasFinished, !isCopyAndDeleteInProgress else { return }
 
         // Video has no note panel, so navigation has no completion to perform.
         guard let completion = action.completion else { return }
         if let name = completion.newName, !applyRenameIfNeeded(newName: name) { return }
+        if completion.action == .copyAndDelete {
+            performCopyAndDelete()
+            return
+        }
         guard performCompletion(completion.action) else { return }
         closeAndFinish()
     }
@@ -118,25 +154,80 @@ final class VideoRenameWorkflowController {
                 return false
             }
             return true
-        case .copyAndDelete: return copyRecordingForDeletion() && deleteRecording()
+        case .copyAndDelete:
+            return false
         case .deleteOnly: return deleteConfirmer() && deleteRecording()
         }
     }
 
-    /// Retain a published cache URL across deletion retries so a successful
-    /// clipboard handoff is not replaced with duplicate cached files.
-    private func copyRecordingForDeletion() -> Bool {
-        if let published = publishedCopyAndDeleteURL,
-           FileManager.default.fileExists(atPath: published.path) {
-            return true
+    private func performCopyAndDelete() {
+        let sourceURL = fileURL
+        guard let sourceVersion = fileVersion, sourceVersion.matches(sourceURL) else {
+            presentError(title: "Copy failed", message: "The recording changed on disk and was left in place.")
+            return
         }
-        guard let published = clipboardService.copyFile(at: fileURL, useCache: true) else {
-            presentError(title: "Copy failed",
-                         message: "Zoomies couldn’t copy the recording to the clipboard, so the original file was left in place. You can try Copy + Delete again.")
-            return false
+
+        if let published = publishedCopyAndDelete,
+           published.sourceURL.standardizedFileURL == fileURL.standardizedFileURL,
+           published.cachedVersion.matches(published.url) {
+            if clipboardService.pasteboardChangeCount != published.changeCount {
+                guard clipboardService.publishFileURL(published.url) != nil,
+                      published.cachedVersion.matches(published.url) else {
+                    presentError(title: "Copy failed",
+                                 message: "Zoomies couldn’t copy the recording to the clipboard, so the original file was left in place. You can try Copy + Delete again.")
+                    return
+                }
+                publishedCopyAndDelete = PublishedCopyAndDelete(
+                    url: published.url,
+                    sourceURL: fileURL,
+                    cachedVersion: published.cachedVersion,
+                    changeCount: clipboardService.pasteboardChangeCount
+                )
+            }
+            if deleteRecording() {
+                closeAndFinish()
+            }
+            return
         }
-        publishedCopyAndDeleteURL = published
-        return true
+
+        isCopyAndDeleteInProgress = true
+        let clipboard = clipboardService
+        let persistenceToken = persistenceTracker.begin()
+        runInBackground { [weak self] in
+            let cachedURL = clipboard.cacheFileForClipboard(at: sourceURL)
+            let cachedVersion = cachedURL.flatMap(WorkflowFileVersion.init(at:))
+            self?.deliverOnMain {
+                guard let self, !self.hasFinished else {
+                    persistenceToken.finish(succeeded: cachedVersion != nil)
+                    return
+                }
+                defer { self.isCopyAndDeleteInProgress = false }
+                guard sourceVersion.matches(sourceURL) else {
+                    persistenceToken.finish(succeeded: false)
+                    self.presentError(title: "Copy failed", message: "The recording changed on disk and was left in place.")
+                    return
+                }
+                guard let cachedURL, let cachedVersion,
+                      cachedVersion.matches(cachedURL),
+                      let published = clipboard.publishFileURL(cachedURL),
+                      cachedVersion.matches(cachedURL) else {
+                    persistenceToken.finish(succeeded: false)
+                    self.presentError(title: "Copy failed",
+                                      message: "Zoomies couldn’t copy the recording to the clipboard, so the original file was left in place. You can try Copy + Delete again.")
+                    return
+                }
+                self.publishedCopyAndDelete = PublishedCopyAndDelete(
+                    url: published,
+                    sourceURL: sourceURL,
+                    cachedVersion: cachedVersion,
+                    changeCount: clipboard.pasteboardChangeCount
+                )
+                if self.deleteRecording(onFailureBeforeAlert: { persistenceToken.finish(succeeded: false) }) {
+                    self.closeAndFinish()
+                    persistenceToken.finish(succeeded: true)
+                }
+            }
+        }
     }
 
     private func applyRenameIfNeeded(newName: String) -> Bool {
@@ -159,8 +250,15 @@ final class VideoRenameWorkflowController {
             }
 
         do {
+            guard fileVersion?.matches(fileURL) == true else {
+                throw CocoaError(.fileNoSuchFile, userInfo: [
+                    NSLocalizedDescriptionKey: "The recording changed on disk and was left in place."
+                ])
+            }
             try FileManager.default.moveItem(at: fileURL, to: targetURL)
             fileURL = targetURL
+            fileVersion = WorkflowFileVersion(at: targetURL)
+            publishedCopyAndDelete = nil
             return true
         } catch {
             presentError(title: "Rename failed", message: error.localizedDescription)
@@ -184,11 +282,18 @@ final class VideoRenameWorkflowController {
         return values.fileResourceIdentifier as? NSObject
     }
 
-    private func deleteRecording() -> Bool {
+    private func deleteRecording(onFailureBeforeAlert: (() -> Void)? = nil) -> Bool {
         if FileManager.default.fileExists(atPath: fileURL.path) {
+            guard fileVersion?.matches(fileURL) == true else {
+                onFailureBeforeAlert?()
+                presentError(title: "Couldn't delete recording",
+                             message: "The recording changed on disk and was left in place.")
+                return false
+            }
             do {
                 try removeFile(fileURL)
             } catch {
+                onFailureBeforeAlert?()
                 presentError(
                     title: "Couldn't delete recording",
                     message: "The original file is still on disk. You can try again."

@@ -231,4 +231,52 @@ final class PNGMetadataTests: XCTestCase {
         )
         XCTAssertEqual(canvas.editableState()?.items.count ?? 0, 0)
     }
+
+    func testEmbedEditorStateWithPromptOmitsOriginalPNGAndRoundTripsCleanly() throws {
+        let burned = try TestSupport.solidImagePNGData(width: 60, height: 40, color: .systemRed)
+        let base = try TestSupport.solidImagePNGData(width: 40, height: 20, color: .systemBlue)
+        let state = EditorCanvasState(
+            baseImagePNG: base,
+            items: [.rect(rect: .init(NSRect(x: 4, y: 5, width: 20, height: 10)),
+                          color: .init(.systemRed), lineWidth: 4)]
+        )
+
+        let embedded = try XCTUnwrap(PNGMetadata.embed(intoPNG: burned, editorState: state, prompt: "Look here"))
+        // OriginalPNG chunk is omitted when editorState carries the base image.
+        XCTAssertNil(PNGMetadata.extract(fromPNG: embedded))
+
+        let all = PNGMetadata.extractAll(fromPNG: embedded)
+        XCTAssertNil(all.originalPNG)
+        XCTAssertEqual(all.prompt, "Look here")
+        XCTAssertEqual(all.editorState?.baseImagePNG, base)
+        XCTAssertEqual(all.editorState?.items, state.items)
+
+        let reopened = WorkflowReopenMetadataLogic.resolve(fileData: embedded)
+        XCTAssertNil(reopened.cleanOriginalPNG)
+        XCTAssertEqual(reopened.prompt, "Look here")
+        XCTAssertEqual(reopened.editorState?.items, state.items)
+        XCTAssertNotNil(reopened.image)
+    }
+
+    func testExtractAllPreservesLegacyCompatibilityWithOriginalPNGAndEditorState() throws {
+        let burned = try TestSupport.solidImagePNGData(width: 60, height: 40, color: .systemRed)
+        let original = try TestSupport.solidImagePNGData(width: 40, height: 20, color: .systemBlue)
+        let state = EditorCanvasState(
+            baseImagePNG: original,
+            items: [.arrow(start: .init(NSPoint(x: 2, y: 3)), end: .init(NSPoint(x: 25, y: 12)),
+                           color: .init(.systemGreen), lineWidth: 4)]
+        )
+        // Legacy format: carries OriginalPNG + Prompt + EditorState together.
+        let legacy = try XCTUnwrap(PNGMetadata.embed(intoPNG: burned, originalPNG: original, prompt: "legacy note", editorState: state))
+
+        let all = PNGMetadata.extractAll(fromPNG: legacy)
+        XCTAssertEqual(all.originalPNG, original)
+        XCTAssertEqual(all.prompt, "legacy note")
+        XCTAssertEqual(all.editorState?.items, state.items)
+
+        let reopened = WorkflowReopenMetadataLogic.resolve(fileData: legacy)
+        XCTAssertEqual(reopened.cleanOriginalPNG, original)
+        XCTAssertEqual(reopened.prompt, "legacy note")
+        XCTAssertEqual(reopened.editorState?.items, state.items)
+    }
 }

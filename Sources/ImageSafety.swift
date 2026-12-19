@@ -115,22 +115,27 @@ enum ImageSafety {
     /// Inspects a file without loading it into memory: PNG dimensions come from
     /// the first 24 bytes, other formats from ImageIO's property lookup.
     static func inspectFile(at url: URL, limits: ImageSafetyLimits = .runtime) -> ImageFileInspection {
+        inspectFileHeader(at: url, limits: limits).inspection
+    }
+
+    private static func inspectFileHeader(at url: URL,
+                                          limits: ImageSafetyLimits) -> (inspection: ImageFileInspection, isPNG: Bool) {
         guard let size = currentFileSize(at: url), size >= 0 else {
-            return .notAnImage
+            return (.notAnImage, false)
         }
         if size > limits.maxFileBytes {
-            return .tooLarge
+            return (.tooLarge, false)
         }
         guard size > 0, let handle = try? FileHandle(forReadingFrom: url) else {
-            return .notAnImage
+            return (.notAnImage, false)
         }
         let header = try? handle.read(upToCount: 24)
         try? handle.close()
         if let header, let dimensions = PNGMetadata.pixelDimensions(ofPNG: header) {
-            return inspection(width: dimensions.width, height: dimensions.height, limits: limits)
+            return (inspection(width: dimensions.width, height: dimensions.height, limits: limits), true)
         }
 
-        return inspectImageFile(at: url, limits: limits)
+        return (inspectImageFile(at: url, limits: limits), false)
     }
 
     private static func inspectImageFile(at url: URL, limits: ImageSafetyLimits) -> ImageFileInspection {
@@ -142,12 +147,39 @@ enum ImageSafety {
     }
 
     static func boundedFileData(at url: URL, limits: ImageSafetyLimits = .runtime) -> Data? {
-        guard inspectFile(at: url, limits: limits) != .tooLarge else { return nil }
+        let result = inspectAndReadFile(at: url, limits: limits)
+        guard result.inspection != .tooLarge else { return nil }
+        return result.data
+    }
+
+    /// Inspects a file once and, if it is safe to open, reads its bounded bytes
+    /// without re-inspecting the header. When `readDataOnlyWhenPNG` is true,
+    /// non-PNG files (JPEG, TIFF, HEIC, etc.) skip reading full file bytes.
+    static func inspectAndReadFile(at url: URL,
+                                   limits: ImageSafetyLimits = .runtime,
+                                   readDataOnlyWhenSafe: Bool = false,
+                                   readDataOnlyWhenPNG: Bool = false,
+                                   readContents: (URL) throws -> Data = { try Data(contentsOf: $0) }) -> (inspection: ImageFileInspection, isPNG: Bool, data: Data?) {
+        let headerResult = inspectFileHeader(at: url, limits: limits)
+        let inspection = headerResult.inspection
+        let isPNG = headerResult.isPNG
+        if inspection == .tooLarge {
+            return (.tooLarge, isPNG, nil)
+        }
+        if readDataOnlyWhenSafe && inspection != .safe {
+            return (inspection, isPNG, nil)
+        }
+        if readDataOnlyWhenPNG && !isPNG {
+            return (inspection, false, nil)
+        }
         guard let size = currentFileSize(at: url),
               size >= 0, size <= limits.maxFileBytes else {
-            return nil
+            return (inspection, isPNG, nil)
         }
-        return try? Data(contentsOf: url)
+        guard let data = try? readContents(url), data.count <= limits.maxFileBytes else {
+            return (inspection, isPNG, nil)
+        }
+        return (inspection, isPNG, data)
     }
 
     static func inspectData(_ data: Data, limits: ImageSafetyLimits = .runtime) -> ImageFileInspection {

@@ -129,17 +129,63 @@ final class FinderSelectionLookupCoordinator {
     var scheduleTimeout: (_ delay: TimeInterval, _ work: @escaping () -> Void) -> Void
     var deliverOnMain: (@escaping () -> Void) -> Void
 
+    private final class LookupAttemptState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var selectionCompleted = false
+        private var timedOut = false
+        private var timeoutWorkItem: DispatchWorkItem?
+
+        func attachTimeout(_ workItem: DispatchWorkItem) {
+            lock.lock()
+            let shouldCancel = selectionCompleted || timedOut
+            if !shouldCancel {
+                timeoutWorkItem = workItem
+            }
+            lock.unlock()
+            if shouldCancel {
+                workItem.cancel()
+            }
+        }
+
+        /// Marks that Finder's AppleScript returned and cancels the AppleScript
+        /// deadline before any post-selection file inspection begins.
+        /// Returns `false` if the timeout already won the race.
+        func markSelectionCompleted() -> Bool {
+            lock.lock()
+            if timedOut {
+                lock.unlock()
+                return false
+            }
+            selectionCompleted = true
+            let item = timeoutWorkItem
+            timeoutWorkItem = nil
+            lock.unlock()
+            item?.cancel()
+            return true
+        }
+
+        /// Marks that the Finder AppleScript deadline elapsed.
+        /// Returns `false` if Finder already returned before the deadline.
+        func markTimedOut() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !selectionCompleted, !timedOut else { return false }
+            timedOut = true
+            timeoutWorkItem = nil
+            return true
+        }
+    }
+
     private var lookupGeneration: UInt64 = 0
     private var didDeliverCurrentLookup = false
+    private let usesCustomTimeoutScheduler: Bool
 
     init(
         timeout: TimeInterval = FinderSelectionLookupCoordinator.defaultTimeout,
         executeOffMain: @escaping (@escaping () -> Void) -> Void = { work in
             DispatchQueue.global(qos: .userInitiated).async(execute: work)
         },
-        scheduleTimeout: @escaping (TimeInterval, @escaping () -> Void) -> Void = { delay, work in
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-        },
+        scheduleTimeout: ((TimeInterval, @escaping () -> Void) -> Void)? = nil,
         deliverOnMain: @escaping (@escaping () -> Void) -> Void = { work in
             if Thread.isMainThread {
                 work()
@@ -150,8 +196,21 @@ final class FinderSelectionLookupCoordinator {
     ) {
         self.timeout = timeout
         self.executeOffMain = executeOffMain
-        self.scheduleTimeout = scheduleTimeout
+        self.usesCustomTimeoutScheduler = scheduleTimeout != nil
+        self.scheduleTimeout = scheduleTimeout ?? { delay, work in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
         self.deliverOnMain = deliverOnMain
+    }
+
+    private func armTimeout(for attempt: LookupAttemptState, work: @escaping () -> Void) {
+        if usesCustomTimeoutScheduler {
+            scheduleTimeout(timeout, work)
+        } else {
+            let workItem = DispatchWorkItem(block: work)
+            attempt.attachTimeout(workItem)
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: workItem)
+        }
     }
 
     /// Starts a Finder selection lookup if one is not already pending.
@@ -173,35 +232,102 @@ final class FinderSelectionLookupCoordinator {
         didDeliverCurrentLookup = false
         lookupGeneration += 1
         let generation = lookupGeneration
+        let attempt = LookupAttemptState()
 
         executeOffMain { [weak self] in
             let result = Result { try runSelection() }
+            _ = attempt.markSelectionCompleted()
             self?.deliverOnMain {
                 self?.finishWorker(generation: generation, result: result, completion: completion)
             }
         }
 
-        scheduleTimeout(timeout) { [weak self] in
+        armTimeout(for: attempt) { [weak self] in
+            guard attempt.markTimedOut() else { return }
             self?.deliverTimeout(generation: generation, completion: completion)
         }
+    }
+
+    /// Starts a Finder selection lookup AND resolves file inspection / PNG
+    /// metadata parsing on the same background worker so reopening never reads
+    /// files or scans PNG chunks on the main thread. The AppleScript deadline
+    /// ends as soon as Finder answers, before file inspection begins.
+    func requestReopen(
+        runSelection: @escaping SelectionRunner = { try FinderSelectionService.selection() },
+        resolve: @escaping (Result<FinderSelectionService.Selection, Error>) -> FinderReopenLogic.Resolved = {
+            FinderReopenLogic.resolveWithMetadata($0)
+        },
+        completion: @escaping (FinderReopenLogic.Resolved) -> Void
+    ) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.requestReopen(runSelection: runSelection, resolve: resolve, completion: completion)
+            }
+            return
+        }
+
+        guard !isLookupInProgress else { return }
+
+        isLookupInProgress = true
+        didDeliverCurrentLookup = false
+        lookupGeneration += 1
+        let generation = lookupGeneration
+        let attempt = LookupAttemptState()
+
+        executeOffMain { [weak self] in
+            let selectionResult = Result { try runSelection() }
+            guard attempt.markSelectionCompleted() else {
+                // Finder timed out before answering; skip file inspection and release the single-flight gate.
+                self?.deliverOnMain {
+                    self?.releaseWorkerGate(generation: generation)
+                }
+                return
+            }
+            let resolved = resolve(selectionResult)
+            self?.deliverOnMain {
+                self?.finishWorker(generation: generation, value: resolved, completion: completion)
+            }
+        }
+
+        armTimeout(for: attempt) { [weak self] in
+            guard attempt.markTimedOut() else { return }
+            self?.deliverTimeout(generation: generation,
+                                 value: resolve(.failure(FinderSelectionLookupError.timeout.asNSError)),
+                                 completion: completion)
+        }
+    }
+
+    private func releaseWorkerGate(generation: UInt64) {
+        guard generation == lookupGeneration else { return }
+        isLookupInProgress = false
     }
 
     /// Delivers the retryable timeout once. The worker gate stays closed until
     /// that AppleScript actually returns, so a retry cannot start a second hung lookup.
     private func deliverTimeout(generation: UInt64, completion: Completion) {
+        deliverTimeout(generation: generation, value: .failure(FinderSelectionLookupError.timeout.asNSError), completion: completion)
+    }
+
+    private func deliverTimeout<Value>(generation: UInt64, value: Value, completion: (Value) -> Void) {
         guard generation == lookupGeneration, !didDeliverCurrentLookup else { return }
         didDeliverCurrentLookup = true
-        completion(.failure(FinderSelectionLookupError.timeout.asNSError))
+        completion(value)
     }
 
     private func finishWorker(generation: UInt64,
                               result: Result<FinderSelectionService.Selection, Error>,
                               completion: Completion) {
+        finishWorker(generation: generation, value: result, completion: completion)
+    }
+
+    private func finishWorker<Value>(generation: UInt64,
+                                     value: Value,
+                                     completion: (Value) -> Void) {
         guard generation == lookupGeneration else { return }
         isLookupInProgress = false
         guard !didDeliverCurrentLookup else { return }
         didDeliverCurrentLookup = true
-        completion(result)
+        completion(value)
     }
 }
 

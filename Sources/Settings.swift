@@ -201,26 +201,23 @@ extension Shortcuts {
 extension Shortcuts {
     func repairingUnsupportedKeyCodes(onRepair: () -> Void) -> Shortcuts {
         var copy = self
-        if !copy.screenshotArea.hasSupportedKeyCode {
-            copy.screenshotArea = Shortcuts.default.screenshotArea
-            onRepair()
+        func repair(_ shortcut: Shortcut, fallback: Shortcut) -> Shortcut {
+            var updated = shortcut
+            if (updated.modifierFlags & UInt32(alphaLock)) != 0 {
+                updated.modifierFlags &= ~UInt32(alphaLock)
+                onRepair()
+            }
+            if !updated.hasSupportedKeyCode || updated.modifierFlags == 0 {
+                onRepair()
+                return fallback
+            }
+            return updated
         }
-        if !copy.screenshotFull.hasSupportedKeyCode {
-            copy.screenshotFull = Shortcuts.default.screenshotFull
-            onRepair()
-        }
-        if !copy.reopenFinderSelection.hasSupportedKeyCode {
-            copy.reopenFinderSelection = Shortcuts.default.reopenFinderSelection
-            onRepair()
-        }
-        if !copy.openScratchpad.hasSupportedKeyCode {
-            copy.openScratchpad = Shortcuts.default.openScratchpad
-            onRepair()
-        }
-        if !copy.toggleRecording.hasSupportedKeyCode {
-            copy.toggleRecording = Shortcuts.default.toggleRecording
-            onRepair()
-        }
+        copy.screenshotArea = repair(copy.screenshotArea, fallback: Shortcuts.default.screenshotArea)
+        copy.screenshotFull = repair(copy.screenshotFull, fallback: Shortcuts.default.screenshotFull)
+        copy.reopenFinderSelection = repair(copy.reopenFinderSelection, fallback: Shortcuts.default.reopenFinderSelection)
+        copy.openScratchpad = repair(copy.openScratchpad, fallback: Shortcuts.default.openScratchpad)
+        copy.toggleRecording = repair(copy.toggleRecording, fallback: Shortcuts.default.toggleRecording)
         return copy
     }
 

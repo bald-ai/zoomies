@@ -539,6 +539,18 @@ final class NumberedMarkerTests: XCTestCase {
         let before = invalidations
         scrollView.magnification = 2.0
         XCTAssertGreaterThan(invalidations, before, "further magnification must refresh again")
+
+        // Panning without changing magnification must NOT invalidate the cursor preview.
+        let afterZoom = invalidations
+        scrollView.contentView.scroll(to: NSPoint(x: 20, y: 15))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        XCTAssertEqual(invalidations, afterZoom, "Panning at constant magnification must not invalidate cursor rects")
+
+        // Switching to a non-marker tool and zooming must NOT invalidate the marker cursor preview.
+        canvas.setTool(.pen)
+        let afterToolSwitch = invalidations
+        scrollView.magnification = 1.5
+        XCTAssertEqual(invalidations, afterToolSwitch, "Magnification changes outside the marker tool must not invalidate cursor rects")
     }
 
     func testMarkerRendersTransparentInteriorWithColoredOutlineAndNumeral() throws {

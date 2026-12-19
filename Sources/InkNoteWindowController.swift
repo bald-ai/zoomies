@@ -6,6 +6,16 @@ import Carbon
 /// mouse input becomes ink, shapes and markers and stray keys are dropped.
 final class InkNoteTextView: NSTextView {
     weak var editor: InkNoteWindowController?
+    /// Counts explicit full-view `needsDisplay = true` assignments (used by tests).
+    private(set) var fullRedrawRequests = 0
+
+    override var needsDisplay: Bool {
+        get { super.needsDisplay }
+        set {
+            if newValue { fullRedrawRequests += 1 }
+            super.needsDisplay = newValue
+        }
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         // Text drawing leaves the context clipped to the text column, which
@@ -13,7 +23,7 @@ final class InkNoteTextView: NSTextView {
         NSGraphicsContext.saveGraphicsState()
         super.draw(dirtyRect)
         NSGraphicsContext.restoreGraphicsState()
-        editor?.drawInk()
+        editor?.drawInk(in: dirtyRect)
     }
     override func mouseDown(with event: NSEvent) {
         if editor?.isDrawing == true { editor?.canvasMouseDown(event) } else { super.mouseDown(with: event) }
@@ -38,11 +48,61 @@ final class InkNoteTextView: NSTextView {
         super.flagsChanged(with: event)
     }
     override func keyDown(with event: NSEvent) {
+        if editor?.isInteractionEnabled == false { return }
         if editor?.handleKey(event) == true { return }
         // While drawing, a key without a command does nothing: drawing only
         // stops for Command+T or Esc.
         if editor?.isDrawing == true { return }
         super.keyDown(with: event)
+    }
+
+    override func copy(_ sender: Any?) {
+        guard editor?.isDrawing != true else { return }
+        super.copy(sender)
+    }
+
+    override func cut(_ sender: Any?) {
+        guard editor?.isInteractionEnabled != false, editor?.isDrawing != true else { return }
+        super.cut(sender)
+    }
+
+    override func paste(_ sender: Any?) {
+        guard editor?.isInteractionEnabled != false, editor?.isDrawing != true else { return }
+        super.paste(sender)
+    }
+
+    override func pasteAsPlainText(_ sender: Any?) {
+        guard editor?.isInteractionEnabled != false, editor?.isDrawing != true else { return }
+        super.pasteAsPlainText(sender)
+    }
+
+    override func selectAll(_ sender: Any?) {
+        guard editor?.isDrawing != true else { return }
+        super.selectAll(sender)
+    }
+
+    override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
+        if editor?.isInteractionEnabled == false {
+            return false
+        }
+        if let replacementString {
+            let current = string as NSString
+            if affectedCharRange.location <= current.length,
+               affectedCharRange.length <= current.length - affectedCharRange.location {
+                let updated = current.replacingCharacters(in: affectedCharRange, with: replacementString)
+                let markerLines = editor.map { InkNoteRenderer.markerLines($0.noteDocument) } ?? ""
+                let currentJoinedCount = MarkerNoteLogic.joined(text: string, markerLines: markerLines).count
+                let proposedJoinedCount = MarkerNoteLogic.joined(text: updated, markerLines: markerLines).count
+                let joinedFits = proposedJoinedCount <= InkNoteDocument.maximumNoteLength
+                    || proposedJoinedCount < currentJoinedCount
+                let rawFits = updated.count <= InkNoteDocument.maximumNoteLength
+                    || updated.count < string.count
+                if !joinedFits || !rawFits {
+                    return false
+                }
+            }
+        }
+        return super.shouldChangeText(in: affectedCharRange, replacementString: replacementString)
     }
 }
 
@@ -108,9 +168,18 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
     private(set) var colorHex: String
     private let settingsStore: SettingsStore?
     private var paletteObserver: NSObjectProtocol?
+    /// Minimum distance in page points between consecutive accepted pen/highlighter points.
+    private static let livePointMinDistanceSquared: CGFloat = 1.5 * 1.5
+
     /// Stroke outlines, index-aligned with the first `paths.count` items.
     private var paths: [CGPath] = []
+    /// Cached per-item page-space bounds, index-aligned with `noteDocument.items`.
+    private var cachedItemBounds: [CGRect] = []
+    /// Cached union of all stroke and marker bounds (excluding text), so typing
+    /// does not walk every stroke point on each keystroke.
+    private var cachedInkBounds: CGRect = .null
     private var current: InkStroke?
+    private var currentStrokePath: CGPath?
     private var shapeDrag: (start: CGPoint, end: CGPoint)?
     /// The note before an eraser sweep or marker drag, for its one undo step.
     private var gestureStart: InkNoteDocument?
@@ -129,8 +198,17 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
     private(set) var shortcutOverlay: EditorShortcutOverlayController?
     private(set) var shortcutHints: [EditorShortcutHint] = []
     private var fixedHints: [EditorShortcutHint] = []
+    private(set) var isInteractionEnabled = true
 
     var isDrawing: Bool { mode == .draw }
+
+    func setEditingEnabled(_ enabled: Bool) {
+        isInteractionEnabled = enabled
+        textView.isEditable = enabled
+        if !enabled {
+            markerNotePopover?.close()
+        }
+    }
 
     /// The tool's cursor while drawing; `nil` while typing (the I-beam).
     var drawingCursor: NSCursor? {
@@ -151,6 +229,7 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
         let window = EditorWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 720),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         super.init(window: window)
+        history.levelsOfUndo = 50
         window.isReleasedWhenClosed = false
         AppTheme.apply(to: window)
         window.title = title
@@ -174,6 +253,7 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
             }
         }
         syncControls()
+        rebuildItemCaches()
         refresh()
     }
     required init?(coder: NSCoder) { nil }
@@ -378,33 +458,182 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
 
     /// Centers the column and keeps the page at least as big as the window
     /// and everything drawn, so far-off drawings scroll into view.
-    private func updateLayout() {
+    private func updateLayout(forceDisplay: Bool = true) {
         let visible = scrollView.contentSize
         let side = max(InkNoteRenderer.margin, floor((visible.width - InkNoteRenderer.columnWidth) / 2))
+        var layoutChanged = false
         if textView.textContainerInset.width != side {
             textView.textContainerInset = NSSize(width: side, height: InkNoteRenderer.margin)
+            layoutChanged = true
         }
-        let drawing = InkNoteRenderer.contentBounds(noteDocument)
+        let textBounds = currentTextBounds()
+        let drawing = textBounds.union(cachedInkBounds)
         let content = drawing.isNull ? CGRect.zero : viewRect(drawing)
-        textView.minSize = NSSize(width: max(visible.width, content.maxX + InkNoteRenderer.margin),
-                                  height: max(visible.height, content.maxY + InkNoteRenderer.margin))
-        textView.frame.size.width = textView.minSize.width
-        textView.sizeToFit()
-        noteBar.maxHeight = max(60, (window?.contentView?.bounds.height ?? 600) / 3)
-        textView.needsDisplay = true
+        let newMinSize = NSSize(width: max(visible.width, content.maxX + InkNoteRenderer.margin),
+                                height: max(visible.height, content.maxY + InkNoteRenderer.margin))
+        if textView.minSize != newMinSize {
+            textView.minSize = newMinSize
+            layoutChanged = true
+        }
+        if textView.frame.size.width != newMinSize.width {
+            textView.frame.size.width = newMinSize.width
+            layoutChanged = true
+        }
+        let previousHeight = textView.frame.size.height
+        let textHeight = textBounds.isNull ? 0 : textBounds.height
+        let requiredHeight = max(newMinSize.height, textHeight + InkNoteRenderer.margin * 2)
+        if forceDisplay || layoutChanged || abs(previousHeight - requiredHeight) > 0.5 {
+            textView.sizeToFit()
+            if abs(textView.frame.size.height - previousHeight) > 0.5 {
+                layoutChanged = true
+            }
+        }
+        let newNoteBarMaxHeight = max(60, (window?.contentView?.bounds.height ?? 600) / 3)
+        if noteBar.maxHeight != newNoteBarMaxHeight {
+            noteBar.maxHeight = newNoteBarMaxHeight
+        }
+        if forceDisplay || layoutChanged {
+            textView.needsDisplay = true
+        }
+    }
+
+    private func currentTextBounds() -> CGRect {
+        guard !textView.string.isEmpty else { return .null }
+        if let layoutManager = textView.layoutManager,
+           let container = textView.textContainer {
+            layoutManager.ensureLayout(for: container)
+            let used = layoutManager.usedRect(for: container)
+            return CGRect(x: 0, y: 0, width: InkNoteRenderer.columnWidth, height: ceil(used.height))
+        }
+        return InkNoteRenderer.textRect(for: InkNoteRenderer.pageText(noteDocument))
+    }
+
+    private func rebuildItemCaches() {
+        paths = noteDocument.items.map { InkGeometry.path(for: $0.stroke) }
+        cachedItemBounds = noteDocument.items.map(InkNoteRenderer.itemBounds)
+        recomputeCachedInkBounds()
+    }
+
+    private func ensureItemCachesAligned() {
+        let count = noteDocument.items.count
+        if paths.count > count || cachedItemBounds.count > count {
+            rebuildItemCaches()
+            return
+        }
+        if paths.count < count {
+            paths += noteDocument.items[paths.count...].map { InkGeometry.path(for: $0.stroke) }
+        }
+        if cachedItemBounds.count < count {
+            cachedItemBounds += noteDocument.items[cachedItemBounds.count...].map(InkNoteRenderer.itemBounds)
+            recomputeCachedInkBounds()
+        }
+    }
+
+    private func recomputeCachedInkBounds() {
+        var union = CGRect.null
+        for rect in cachedItemBounds {
+            union = union.union(rect)
+        }
+        for marker in noteDocument.markers {
+            union = union.union(InkNoteRenderer.markerBounds(marker))
+        }
+        cachedInkBounds = union
+    }
+
+    /// Updates `paths` and `cachedItemBounds` from `oldItems` to `newItems`
+    /// while reusing unchanged prefix/suffix/moved entries instead of wiping
+    /// the entire cache on single-item edits.
+    private func updateItemCaches(from oldItems: [InkNoteDocument.Item], to newItems: [InkNoteDocument.Item]) {
+        guard paths.count == oldItems.count, cachedItemBounds.count == oldItems.count else {
+            paths = newItems.map { InkGeometry.path(for: $0.stroke) }
+            cachedItemBounds = newItems.map(InkNoteRenderer.itemBounds)
+            return
+        }
+
+        if newItems.count >= oldItems.count, newItems.starts(with: oldItems) {
+            paths += newItems[oldItems.count...].map { InkGeometry.path(for: $0.stroke) }
+            cachedItemBounds += newItems[oldItems.count...].map(InkNoteRenderer.itemBounds)
+            return
+        }
+
+        if newItems.count < oldItems.count, oldItems.starts(with: newItems) {
+            paths = Array(paths.prefix(newItems.count))
+            cachedItemBounds = Array(cachedItemBounds.prefix(newItems.count))
+            return
+        }
+
+        if newItems.count == oldItems.count {
+            for index in newItems.indices {
+                if oldItems[index].stroke == newItems[index].stroke {
+                    let dx = newItems[index].x - oldItems[index].x
+                    let dy = newItems[index].y - oldItems[index].y
+                    if dx != 0 || dy != 0 {
+                        cachedItemBounds[index] = cachedItemBounds[index].offsetBy(dx: dx, dy: dy)
+                    }
+                } else {
+                    paths[index] = InkGeometry.path(for: newItems[index].stroke)
+                    cachedItemBounds[index] = InkNoteRenderer.itemBounds(newItems[index])
+                }
+            }
+            return
+        }
+
+        // Preserve common prefix and suffix (e.g. single-stroke delete/erase/undo).
+        var prefix = 0
+        let minCount = min(oldItems.count, newItems.count)
+        while prefix < minCount && oldItems[prefix] == newItems[prefix] {
+            prefix += 1
+        }
+        var suffix = 0
+        while suffix < (minCount - prefix)
+                && oldItems[oldItems.count - 1 - suffix] == newItems[newItems.count - 1 - suffix] {
+            suffix += 1
+        }
+
+        var nextPaths: [CGPath] = []
+        var nextBounds: [CGRect] = []
+        nextPaths.reserveCapacity(newItems.count)
+        nextBounds.reserveCapacity(newItems.count)
+
+        if prefix > 0 {
+            nextPaths.append(contentsOf: paths[0..<prefix])
+            nextBounds.append(contentsOf: cachedItemBounds[0..<prefix])
+        }
+        let middleEnd = newItems.count - suffix
+        for index in prefix..<middleEnd {
+            nextPaths.append(InkGeometry.path(for: newItems[index].stroke))
+            nextBounds.append(InkNoteRenderer.itemBounds(newItems[index]))
+        }
+        if suffix > 0 {
+            let oldSuffixStart = oldItems.count - suffix
+            nextPaths.append(contentsOf: paths[oldSuffixStart..<oldItems.count])
+            nextBounds.append(contentsOf: cachedItemBounds[oldSuffixStart..<oldItems.count])
+        }
+        paths = nextPaths
+        cachedItemBounds = nextBounds
     }
 
     // MARK: - Note
 
     /// Every drawing change goes through here, so ⌘Z steps through ink and
     /// text in the order they happened.
-    private func setDocument(_ new: InkNoteDocument) {
+    private func setDocument(_ new: InkNoteDocument,
+                             preservedPaths: [CGPath]? = nil,
+                             preservedBounds: [CGRect]? = nil) {
         let old = noteDocument
         guard new != old else { return }
         textView.breakUndoCoalescing()
         history.registerUndo(withTarget: self) { $0.setDocument(old) }
-        if !new.items.starts(with: old.items) { paths = [] }
+        if let preservedPaths, let preservedBounds,
+           preservedPaths.count == new.items.count,
+           preservedBounds.count == new.items.count {
+            paths = preservedPaths
+            cachedItemBounds = preservedBounds
+        } else {
+            updateItemCaches(from: old.items, to: new.items)
+        }
         noteDocument = new
+        recomputeCachedInkBounds()
         refresh()
     }
 
@@ -421,13 +650,13 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
         let lines = InkNoteRenderer.markerLines(noteDocument)
         noteBar.text = lines
         noteBar.isHidden = lines.isEmpty
-        updateLayout()
+        updateLayout(forceDisplay: true)
     }
 
     /// Typing on the page edits the note's text; its marker lines stay.
     func textDidChange(_ notification: Notification) {
         noteDocument.note = MarkerNoteLogic.joined(text: textView.string, markerLines: InkNoteRenderer.markerLines(noteDocument))
-        updateLayout()
+        updateLayout(forceDisplay: false)
     }
 
     func textView(_ textView: NSTextView, shouldChangeTypingAttributes oldTypingAttributes: [String: Any] = [:],
@@ -435,29 +664,43 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
         InkNoteRenderer.textAttributes
     }
 
-    func drawInk() {
-        if paths.count > noteDocument.items.count { paths = [] }
-        paths += noteDocument.items[paths.count...].map { InkGeometry.path(for: $0.stroke) }
+    func drawInk(in dirtyRect: NSRect? = nil) {
+        ensureItemCachesAligned()
         guard let context = NSGraphicsContext.current?.cgContext else { return }
+        let pageDirtyRect = dirtyRect.map { $0.offsetBy(dx: -pageOrigin.x, dy: -pageOrigin.y) }
         context.saveGState()
         context.translateBy(x: pageOrigin.x, y: pageOrigin.y)
-        InkNoteRenderer.draw(noteDocument, current: current, paths: paths, drawsText: false)
-        drawSelectionOutline()
+        InkNoteRenderer.draw(noteDocument,
+                             current: current,
+                             currentPath: currentStrokePath,
+                             paths: paths,
+                             itemBounds: cachedItemBounds,
+                             dirtyRect: pageDirtyRect,
+                             drawsText: false)
+        drawSelectionOutline(in: pageDirtyRect)
         context.restoreGState()
     }
 
     /// The screenshot editor's selection outlines: orange dashes around a
     /// stroke or shape, thin white dashes around a marker. Never saved.
-    private func drawSelectionOutline() {
+    private func drawSelectionOutline(in dirtyRect: CGRect? = nil) {
+        let rect: CGRect
         let path: NSBezierPath
         switch selection {
         case .item(let index) where noteDocument.items.indices.contains(index):
-            path = NSBezierPath(rect: InkNoteRenderer.itemBounds(noteDocument.items[index]).insetBy(dx: -5, dy: -5))
+            let bounds = cachedItemBounds.indices.contains(index)
+                ? cachedItemBounds[index]
+                : InkNoteRenderer.itemBounds(noteDocument.items[index])
+            rect = bounds.insetBy(dx: -5, dy: -5)
+            if let dirtyRect, !rect.insetBy(dx: -2, dy: -2).intersects(dirtyRect) { return }
+            path = NSBezierPath(rect: rect)
             path.setLineDash([5, 3], count: 2, phase: 0)
             path.lineWidth = 2
             NSColor.systemOrange.withAlphaComponent(0.95).setStroke()
         case .marker(let index) where noteDocument.markers.indices.contains(index):
-            path = NSBezierPath(rect: InkNoteRenderer.markerBounds(noteDocument.markers[index]).insetBy(dx: -3, dy: -3))
+            rect = InkNoteRenderer.markerBounds(noteDocument.markers[index]).insetBy(dx: -3, dy: -3)
+            if let dirtyRect, !rect.insetBy(dx: -2, dy: -2).intersects(dirtyRect) { return }
+            path = NSBezierPath(rect: rect)
             path.setLineDash([4, 3], count: 2, phase: 0)
             path.lineWidth = 1
             NSColor.white.withAlphaComponent(0.8).setStroke()
@@ -478,11 +721,17 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
 
     /// Delete or Backspace with Select. A marker takes its Note box line along.
     func deleteSelection() {
+        revertActiveGesture()
         guard let selection else { return }
+        ensureItemCachesAligned()
         var new = noteDocument
+        var nextPaths = paths
+        var nextBounds = cachedItemBounds
         switch selection {
         case .item(let index) where new.items.indices.contains(index):
             new.items.remove(at: index)
+            if nextPaths.indices.contains(index) { nextPaths.remove(at: index) }
+            if nextBounds.indices.contains(index) { nextBounds.remove(at: index) }
         case .marker(let index) where new.markers.indices.contains(index):
             new.markers.remove(at: index)
             new.note = MarkerNoteLogic.removingLines(notIn: Set(new.markers.map(\.number)), from: new.note)
@@ -490,7 +739,7 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
             break
         }
         self.selection = nil
-        setDocument(new)
+        setDocument(new, preservedPaths: nextPaths, preservedBounds: nextBounds)
         textView.needsDisplay = true
     }
 
@@ -505,8 +754,14 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
     }
 
     /// Stamps the next number, continuing past the highest marker so removing
-    /// one never renumbers the others.
+    /// one never renumbers the others. Caps total markers at
+    /// `InkNoteDocument.maximumMarkers` so the editor never produces a document
+    /// its own reader would reject.
     func addMarker(at point: CGPoint) {
+        guard noteDocument.markers.count < InkNoteDocument.maximumMarkers else {
+            NSSound.beep()
+            return
+        }
         var new = noteDocument
         let number = min((new.markers.map(\.number).max() ?? 0) + 1, EditorDrawing.MarkerItem.maxNumber)
         new.markers.append(.init(number: number, x: point.x, y: point.y, color: colorHex))
@@ -527,22 +782,93 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
     /// Removes strokes and markers under the eraser. Undo is registered once,
     /// when the sweep ends.
     func erase(at point: CGPoint) {
-        let before = (noteDocument.items.count, noteDocument.markers.count)
-        noteDocument.items.removeAll { item in item.stroke.hits(CGPoint(x: point.x - item.x, y: point.y - item.y)) }
-        noteDocument.markers.removeAll { InkNoteRenderer.markerBounds($0).contains(point) }
-        if before != (noteDocument.items.count, noteDocument.markers.count) {
-            paths = []
-            textView.needsDisplay = true
+        ensureItemCachesAligned()
+        var dirty = CGRect.null
+        var removedAny = false
+
+        for index in noteDocument.items.indices.reversed() {
+            let item = noteDocument.items[index]
+            let bounds = cachedItemBounds[index]
+            if bounds.insetBy(dx: -8, dy: -8).contains(point),
+               item.stroke.hits(CGPoint(x: point.x - item.x, y: point.y - item.y)) {
+                dirty = dirty.union(bounds.insetBy(dx: -4, dy: -4))
+                noteDocument.items.remove(at: index)
+                paths.remove(at: index)
+                cachedItemBounds.remove(at: index)
+                removedAny = true
+            }
+        }
+        for index in noteDocument.markers.indices.reversed() {
+            let bounds = InkNoteRenderer.markerBounds(noteDocument.markers[index])
+            if bounds.contains(point) {
+                dirty = dirty.union(bounds.insetBy(dx: -4, dy: -4))
+                noteDocument.markers.remove(at: index)
+                removedAny = true
+            }
+        }
+        if removedAny {
+            recomputeCachedInkBounds()
+            if !dirty.isNull {
+                textView.setNeedsDisplay(viewRect(dirty))
+            } else {
+                textView.needsDisplay = true
+            }
         }
     }
 
     /// Option+Backspace while drawing, like Clear in the screenshot editor; one undo step.
     func clearInk() {
+        revertActiveGesture()
+        selection = nil
         var new = noteDocument
         new.items = []
         new.markers = []
         new.note = MarkerNoteLogic.removingLines(notIn: [], from: new.note)
-        setDocument(new)
+        setDocument(new, preservedPaths: [], preservedBounds: [])
+    }
+
+    private func clearGestureState() {
+        current = nil
+        currentStrokePath = nil
+        shapeDrag = nil
+        gestureStart = nil
+        draggedMarker = nil
+        lastSelectDragPoint = nil
+    }
+
+    /// Finalizes any live-mutating gesture (eraser sweep or marker/selection drag)
+    /// through `finishGesture()` so its undo step is registered and erased marker
+    /// note lines are removed, then clears any unfinished stroke/shape preview.
+    private func commitActiveGesture() {
+        if gestureStart != nil {
+            finishGesture()
+        }
+        let hadPreview = current != nil || shapeDrag != nil
+        clearGestureState()
+        if hadPreview {
+            textView.needsDisplay = true
+        }
+    }
+
+    /// Cancels any in-flight gesture. If an eraser sweep or drag already mutated
+    /// `noteDocument`, restores `gestureStart` and rebuilds caches so undo/clear/
+    /// delete operates on a clean pre-gesture document. Returns `true` when live
+    /// mutations were reverted.
+    @discardableResult
+    private func revertActiveGesture() -> Bool {
+        let hadPreview = current != nil || shapeDrag != nil
+        let start = gestureStart
+        clearGestureState()
+        if let start, noteDocument != start {
+            noteDocument = start
+            rebuildItemCaches()
+            refresh()
+            return true
+        }
+        if hadPreview {
+            textView.needsDisplay = true
+        }
+        return false
     }
 
     /// Ends an eraser sweep or marker drag as one undo step. Erased markers
@@ -554,8 +880,10 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
         lastSelectDragPoint = nil
         var after = noteDocument
         after.note = MarkerNoteLogic.removingLines(notIn: Set(after.markers.map(\.number)), from: after.note)
+        let keptPaths = paths
+        let keptBounds = cachedItemBounds
         noteDocument = start
-        setDocument(after)
+        setDocument(after, preservedPaths: keptPaths, preservedBounds: keptBounds)
     }
 
     // MARK: - Mouse
@@ -572,6 +900,7 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
     }
 
     func canvasMouseDown(_ event: NSEvent) {
+        guard isInteractionEnabled else { return }
         window?.makeFirstResponder(textView)
         let point = canvasPoint(event)
         switch tool {
@@ -598,44 +927,88 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
             let marker = noteDocument.markers[index]
             draggedMarker = (index, CGPoint(x: point.x - marker.x, y: point.y - marker.y))
         case .pen, .highlighter:
-            current = InkStroke(tool: tool == .highlighter ? .highlighter : .pen, color: colorHex,
-                                width: tool == .highlighter ? 17 : 3.2, points: [inkPoint(event)])
-            textView.needsDisplay = true
+            let startPoint = inkPoint(event)
+            let stroke = InkStroke(tool: tool == .highlighter ? .highlighter : .pen, color: colorHex,
+                                   width: tool == .highlighter ? 17 : 3.2, points: [startPoint])
+            current = stroke
+            currentStrokePath = InkGeometry.path(for: stroke)
+            let pad = stroke.width + 8
+            textView.setNeedsDisplay(viewRect(CGRect(x: startPoint.x - pad, y: startPoint.y - pad,
+                                                     width: pad * 2, height: pad * 2)))
         case .line, .arrow, .rectangle, .ellipse:
             shapeDrag = (point, point)
             current = InkStroke(tool: .shape, color: colorHex, width: Self.shapeWidth, points: [])
+            currentStrokePath = nil
         }
     }
 
     func canvasMouseDragged(_ event: NSEvent) {
+        guard isInteractionEnabled else { return }
         let point = canvasPoint(event)
         if let drag = draggedMarker {
+            guard noteDocument.markers.indices.contains(drag.index) else {
+                draggedMarker = nil
+                return
+            }
+            let before = InkNoteRenderer.markerBounds(noteDocument.markers[drag.index])
             noteDocument.markers[drag.index].x = point.x - drag.offset.x
             noteDocument.markers[drag.index].y = point.y - drag.offset.y
-            textView.needsDisplay = true
+            let after = InkNoteRenderer.markerBounds(noteDocument.markers[drag.index])
+            textView.setNeedsDisplay(viewRect(before.union(after).insetBy(dx: -4, dy: -4)))
         } else if let last = lastSelectDragPoint, let selection {
+            ensureItemCachesAligned()
             let dx = point.x - last.x, dy = point.y - last.y
+            let dirty: CGRect
             switch selection {
             case .item(let index):
+                guard noteDocument.items.indices.contains(index), cachedItemBounds.indices.contains(index) else {
+                    lastSelectDragPoint = nil
+                    self.selection = nil
+                    return
+                }
+                let before = cachedItemBounds[index]
                 noteDocument.items[index].x += dx
                 noteDocument.items[index].y += dy
+                let after = before.offsetBy(dx: dx, dy: dy)
+                cachedItemBounds[index] = after
+                dirty = before.union(after).insetBy(dx: -8, dy: -8)
             case .marker(let index):
+                guard noteDocument.markers.indices.contains(index) else {
+                    lastSelectDragPoint = nil
+                    self.selection = nil
+                    return
+                }
+                let before = InkNoteRenderer.markerBounds(noteDocument.markers[index])
                 noteDocument.markers[index].x += dx
                 noteDocument.markers[index].y += dy
+                let after = InkNoteRenderer.markerBounds(noteDocument.markers[index])
+                dirty = before.union(after).insetBy(dx: -6, dy: -6)
             }
             lastSelectDragPoint = point
-            textView.needsDisplay = true
+            textView.setNeedsDisplay(viewRect(dirty))
         } else if gestureStart != nil {
             erase(at: point)
         } else if shapeDrag != nil {
             shapeDrag?.end = point
             updateShape(constrained: event.modifierFlags.contains(.shift))
         } else if let stroke = current {
-            current?.points.append(inkPoint(event))
-            // Only the growing end of a stroke changes shape.
-            let tail = InkStroke(tool: stroke.tool, color: stroke.color, width: stroke.width,
-                                 points: Array(stroke.points.suffix(13)) + [inkPoint(event)])
-            textView.setNeedsDisplay(viewRect(tail.bounds.insetBy(dx: -stroke.width - 8, dy: -stroke.width - 8)))
+            let nextPoint = inkPoint(event)
+            if let last = stroke.points.last {
+                let dx = nextPoint.x - last.x
+                let dy = nextPoint.y - last.y
+                if dx * dx + dy * dy < Self.livePointMinDistanceSquared {
+                    textView.autoscroll(with: event)
+                    return
+                }
+            }
+            current?.points.append(nextPoint)
+            if let updated = current {
+                currentStrokePath = InkGeometry.path(for: updated)
+                // Only the growing end of a stroke changes shape.
+                let tail = InkStroke(tool: updated.tool, color: updated.color, width: updated.width,
+                                     points: Array(updated.points.suffix(14)))
+                textView.setNeedsDisplay(viewRect(tail.bounds.insetBy(dx: -updated.width - 8, dy: -updated.width - 8)))
+            }
         } else {
             return
         }
@@ -643,18 +1016,27 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
     }
 
     func canvasMouseUp(_ event: NSEvent) {
+        guard isInteractionEnabled else { return }
         if gestureStart != nil {
             finishGesture()
             return
         }
-        guard let stroke = current else { return }
+        guard var stroke = current else { return }
         current = nil
+        currentStrokePath = nil
         if shapeDrag != nil {
             shapeDrag = nil
             // A click with a shape tool draws nothing, as in the screenshot editor.
             guard stroke.bounds.width >= 2 || stroke.bounds.height >= 2 else {
                 textView.needsDisplay = true
                 return
+            }
+        } else {
+            // Preserve the exact final endpoint even if the last drag delta was
+            // below the decimation threshold.
+            let endPoint = inkPoint(event)
+            if let last = stroke.points.last, last.x != endPoint.x || last.y != endPoint.y {
+                stroke.points.append(endPoint)
             }
         }
         commit(stroke)
@@ -667,6 +1049,7 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
         stroke.points = shape.points(from: drag.start, to: drag.end, constrained: constrained)
             .map { InkPoint(x: $0.x, y: $0.y, pressure: -1) }
         current = stroke
+        currentStrokePath = InkGeometry.path(for: stroke)
         textView.setNeedsDisplay(viewRect(old.union(stroke.bounds).insetBy(dx: -stroke.width - 4, dy: -stroke.width - 4)))
     }
 
@@ -731,22 +1114,27 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
     // MARK: - Modes, tools and keys
 
     func setMode(_ new: Mode) {
+        if new != mode || new == .type { commitActiveGesture() }
         mode = new
-        if new == .type { current = nil; shapeDrag = nil; selection = nil }
+        if new == .type { selection = nil }
         syncControls()
     }
 
     /// Picking a tool, by key or button, starts drawing.
     func setTool(_ new: Tool) {
+        if new != tool { commitActiveGesture() }
         if new != .select { selection = nil }
         tool = new
         setMode(.draw)
     }
 
     func setColor(_ index: Int) {
-        guard palette.indices.contains(index) else { return }
+        guard isInteractionEnabled, palette.indices.contains(index) else { return }
         colorHex = palette[index].hex
-        if tool == .eraser { tool = .pen }
+        if tool == .eraser {
+            commitActiveGesture()
+            tool = .pen
+        }
         setMode(.draw)
     }
 
@@ -772,7 +1160,11 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
     @objc private func undoPressed() { perform(.undo) }
     @objc private func redoPressed() { perform(.redo) }
     @objc private func clearPressed() { perform(.clearInk) }
-    @objc private func closePressed() { onAction?(.close(noteDocument)) }
+    @objc private func closePressed() {
+        guard isInteractionEnabled else { return }
+        commitActiveGesture()
+        onAction?(.close(noteDocument))
+    }
     @objc private func copyPressed() { perform(.copyAndSave) }
     @objc private func savePressed() { perform(.save) }
 
@@ -781,12 +1173,14 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
     }
 
     @objc private func swatchClicked(_ sender: InkSwatchButton) {
+        guard isInteractionEnabled else { return }
         if let index = swatches.firstIndex(where: { $0 === sender }) { setColor(index) }
         window?.makeFirstResponder(textView)
     }
 
     @discardableResult
     func handleKey(_ event: NSEvent) -> Bool {
+        guard isInteractionEnabled else { return true }
         guard event.type == .keyDown,
               let command = InkNoteKeymap.command(keyCode: event.keyCode, characters: event.charactersIgnoringModifiers ?? "",
                                                   flags: event.modifierFlags, isDrawing: isDrawing) else { return false }
@@ -795,6 +1189,7 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
     }
 
     func perform(_ command: InkNoteKeymap.Command) {
+        guard isInteractionEnabled else { return }
         switch command {
         case .type: setMode(.type)
         case .draw: setMode(.draw)
@@ -808,17 +1203,25 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
         case .copy: textView.copy(nil)
         case .cut: textView.cut(nil)
         case .paste: textView.paste(nil)
-        case .save: onAction?(.save(noteDocument))
-        case .copyAndSave: onAction?(.copyAndSave(noteDocument))
+        case .save:
+            commitActiveGesture()
+            onAction?(.save(noteDocument))
+        case .copyAndSave:
+            commitActiveGesture()
+            onAction?(.copyAndSave(noteDocument))
         case .close:
             // Esc lets go of a selection first, as in the screenshot editor.
             if selection != nil {
+                commitActiveGesture()
                 selection = nil
                 textView.needsDisplay = true
             } else {
+                commitActiveGesture()
                 onAction?(.close(noteDocument))
             }
-        case .backToNote: onAction?(.backToNote(noteDocument))
+        case .backToNote:
+            commitActiveGesture()
+            onAction?(.backToNote(noteDocument))
         }
         if let window, window.isVisible, window.firstResponder !== textView, markerNotePopover == nil {
             window.makeFirstResponder(textView)
@@ -826,13 +1229,17 @@ final class InkNoteWindowController: NSWindowController, NSWindowDelegate, NSTex
     }
 
     func undo() {
+        // Reverting an already-mutated drag/eraser sweep cancels that in-flight
+        // gesture cleanly without also popping the prior committed undo step.
+        let reverted = revertActiveGesture()
         selection = nil
         textView.breakUndoCoalescing()
-        if history.canUndo { history.undo() }
+        if !reverted, history.canUndo { history.undo() }
         textView.needsDisplay = true
     }
 
     func redo() {
+        revertActiveGesture()
         selection = nil
         if history.canRedo { history.redo() }
         textView.needsDisplay = true
@@ -886,7 +1293,7 @@ final class InkSwatchButton: NSButton {
     required init?(coder: NSCoder) { nil }
 
     override func draw(_ dirtyRect: NSRect) {
-        let color = NSColor(hex: hex)
+        let color = InkNoteRenderer.cachedNSColor(hex: hex)
         if isChosen {
             color.setStroke()
             let ring = NSBezierPath(ovalIn: bounds.insetBy(dx: 1, dy: 1))

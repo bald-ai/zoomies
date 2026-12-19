@@ -39,6 +39,15 @@ class NotePanelController: NSWindowController {
         set { textView.setFixedWhiteString(String(newValue.prefix(maxLength))) }
     }
 
+    var isEditingEnabled: Bool {
+        get { textView.isEditable }
+        set { textView.isEditable = newValue }
+    }
+
+    func setEditingEnabled(_ enabled: Bool) {
+        isEditingEnabled = enabled
+    }
+
     init(initialText: String,
          escapeKeyDeletesFile: Bool = true,
          showsCopyAndDelete: Bool = true,
@@ -71,6 +80,7 @@ class NotePanelController: NSWindowController {
     }
 
     private func handleKeyCommand(_ command: KeyCommand) {
+        guard isEditingEnabled else { return }
         let value = String(textView.string.prefix(maxLength))
         let actions: [KeyCommand: NotePanelAction?] = [
             .enter: .save(text: value),
@@ -182,6 +192,7 @@ private final class LockedWhiteNoteTextView: NSTextView {
     var onEdited: (() -> Void)?
 
     override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
+        guard isEditable else { return false }
         let current = string as NSString
         if let replacementString,
            affectedCharRange.location <= current.length,
@@ -282,12 +293,14 @@ private final class LockedWhiteNoteTextView: NSTextView {
     }
 
     override func insertText(_ insertString: Any, replacementRange: NSRange) {
+        guard isEditable else { return }
         enforceTypingColor()
         let plainText = (insertString as? NSAttributedString)?.string ?? insertString
         super.insertText(plainText, replacementRange: replacementRange)
     }
 
     override func paste(_ sender: Any?) {
+        guard isEditable else { return }
         enforceTypingColor()
         super.pasteAsPlainText(sender)
     }

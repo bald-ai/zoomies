@@ -2,11 +2,17 @@ import AppKit
 
 /// Manages the NSStatusItem (menubar icon and menu).
 final class TrayService {
+    private struct RenderedRecordingState: Equatable {
+        let state: ScreenRecordingService.State
+        let displayedSeconds: Int?
+    }
+
     private let statusItem: NSStatusItem?
     private let button: NSButton?
     private let onQuit: () -> Void
     private(set) var menu: NSMenu!
     private let onShowSettings: () -> Void
+    private var lastRenderedRecording: RenderedRecordingState?
 
     convenience init(onShowSettings: @escaping () -> Void) {
         let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -45,6 +51,21 @@ final class TrayService {
     @MainActor
     func updateRecording(state: ScreenRecordingService.State, elapsed: TimeInterval) {
         guard let button else { return }
+        let displayedSeconds: Int?
+        switch state {
+        case .idle:
+            displayedSeconds = nil
+        case .starting:
+            displayedSeconds = 0
+        case .recording, .stopping:
+            let limit = Int(ScreenRecordingService.maxDuration)
+            displayedSeconds = min(limit, max(0, Int(elapsed)))
+        }
+
+        let rendered = RenderedRecordingState(state: state, displayedSeconds: displayedSeconds)
+        guard rendered != lastRenderedRecording else { return }
+        lastRenderedRecording = rendered
+
         switch state {
         case .idle:
             button.attributedTitle = NSAttributedString(string: "")
@@ -53,9 +74,7 @@ final class TrayService {
         case .starting:
             setRecordingTitle("0")
         case .recording, .stopping:
-            let limit = Int(ScreenRecordingService.maxDuration)
-            let seconds = min(limit, max(0, Int(elapsed)))
-            setRecordingTitle(String(seconds))
+            setRecordingTitle(String(displayedSeconds ?? 0))
         }
     }
 

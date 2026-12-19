@@ -32,8 +32,12 @@ enum InkNoteKeymap {
         UInt16(kVK_ANSI_Q): .nextColor
     ]
 
-    private static let commandKeys: [String: Command] = [
-        "t": .type, "d": .draw, "z": .undo, "a": .selectAll, "c": .copy, "x": .cut, "v": .paste
+    private static let sharedCommandKeys: [String: Command] = [
+        "t": .type, "d": .draw, "z": .undo
+    ]
+
+    private static let typingCommandKeys: [String: Command] = [
+        "a": .selectAll, "c": .copy, "x": .cut, "v": .paste
     ]
 
     static func command(keyCode: UInt16, characters: String, flags rawFlags: NSEvent.ModifierFlags,
@@ -41,7 +45,11 @@ enum InkNoteKeymap {
         let flags = rawFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function])
         let isReturn = keyCode == UInt16(kVK_Return) || keyCode == UInt16(kVK_ANSI_KeypadEnter)
         if isReturn, flags.contains(.command) { return .copyAndSave }
-        if flags == [.command] { return commandKeys[characters.lowercased()] }
+        if flags == [.command] {
+            let key = characters.lowercased()
+            if let shared = sharedCommandKeys[key] { return shared }
+            return isDrawing ? nil : typingCommandKeys[key]
+        }
         if flags == [.command, .shift] { return characters.lowercased() == "z" ? .redo : nil }
         if flags == [.shift], keyCode == UInt16(kVK_Tab) { return .backToNote }
         // While typing, Esc leaves for drawing and everything else is text.

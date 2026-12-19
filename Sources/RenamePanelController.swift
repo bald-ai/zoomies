@@ -33,6 +33,20 @@ final class RenamePanelController: NSWindowController {
     private var originalExtension: String = ""
     private var allowsNoteNavigation: Bool = true
 
+    var isEditingEnabled: Bool {
+        get { textField.isEditable }
+        set {
+            textField.isEditable = newValue
+            if let fieldEditor = textField.currentEditor() as? NSTextView {
+                fieldEditor.isEditable = newValue
+            }
+        }
+    }
+
+    func setEditingEnabled(_ enabled: Bool) {
+        isEditingEnabled = enabled
+    }
+
     convenience init(initialFilename: String,
                      escapeKeyDeletesFile: Bool = true,
                      showsCopyAndDiscard: Bool = true,
@@ -65,6 +79,7 @@ final class RenamePanelController: NSWindowController {
     }
 
     private func handleKeyCommand(_ command: KeyCommand) {
+        guard isEditingEnabled else { return }
         let sanitized = sanitizedFilename(from: textField.stringValue)
         textField.stringValue = WorkflowFilenameLogic.editableFilename(sanitized)
         let name = textField.stringValue

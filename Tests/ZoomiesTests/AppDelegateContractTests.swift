@@ -153,4 +153,191 @@ final class AppDelegateContractTests: XCTestCase {
         XCTAssertFalse(f.screenshot.isBusyForUserCommands)
         XCTAssertNotNil(NSImage(contentsOf: url))
     }
+
+    func testApplicationShouldTerminateWaitsForInFlightSavesBeforeReplying() async throws {
+        _ = NSApplication.shared
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let store = SettingsStore(fileURL: root.appendingPathComponent("settings.json"))
+        let backup = BackupService(backupsDirectory: root.appendingPathComponent("backups"))
+        let clipboard = ClipboardService(cacheDirectory: root.appendingPathComponent("cache"), pasteboardWriter: { _ in true })
+        let sound = ScreenshotSoundPlayer(locateResource: { nil })
+        let hotKeys = HotKeyService(registerHotKey: { _, _, _ in EventHotKeyRef(bitPattern: 1) }, unregisterHotKey: { _ in })
+        let recording = ScreenRecordingService()
+
+        var pendingNoteSaves: [() -> Void] = []
+        let notesDir = root.appendingPathComponent("notes")
+        let scratchpad = ScratchpadService(
+            clipboardService: clipboard,
+            drawingEditorEnabled: false,
+            desktopDirectory: notesDir,
+            showNote: { _ in },
+            showRename: { _ in },
+            showEditor: { _ in },
+            errorPresenter: { title, msg in XCTFail("Unexpected error: \(title): \(msg)") },
+            confirmDiscard: { true },
+            runInBackground: { pendingNoteSaves.append($0) },
+            deliverOnMain: { work in MainActor.assumeIsolated(work) }
+        )
+        let screenshot = ScreenshotService(
+            settingsStore: store,
+            backupService: backup,
+            clipboardService: clipboard,
+            desktopDirectory: root.appendingPathComponent("desktop"),
+            soundPlayer: sound,
+            workflowPresenter: { _ in },
+            errorPresenter: { _, _ in }
+        )
+
+        var terminationReplies: [Bool] = []
+        let app = AppDelegate(
+            settingsStore: store,
+            makeServices: { _ in
+                .init(backup: backup, clipboard: clipboard, screenshot: screenshot,
+                      scratchpad: scratchpad, hotKeys: hotKeys, recording: recording, sound: sound)
+            },
+            presentation: .init(
+                tray: { TrayService(button: NSButton(), onShowSettings: $0, onQuit: {}) },
+                welcome: { _ in },
+                video: { _ in },
+                settings: { _ in },
+                terminationReply: { terminationReplies.append($0) }
+            ),
+            terminationWaitTimeout: 0.05
+        )
+        app.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        await sound.flush()
+
+        // 1. In-flight Scratchpad save delays termination until save completes.
+        scratchpad.open(date: Date(timeIntervalSince1970: 1_790_000_000))
+        scratchpad.handleNoteAction(.save(text: "Do not lose on quit"))
+        XCTAssertTrue(scratchpad.hasInFlightPersistence)
+        XCTAssertEqual(app.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+        XCTAssertTrue(terminationReplies.isEmpty, "Must not reply to terminate while Scratchpad save is still running")
+
+        XCTAssertEqual(pendingNoteSaves.count, 1)
+        pendingNoteSaves.removeFirst()()
+        XCTAssertFalse(scratchpad.hasInFlightPersistence)
+        XCTAssertEqual(terminationReplies, [true], "Must reply true once in-flight save completes")
+        let savedFiles = try FileManager.default.contentsOfDirectory(atPath: notesDir.path)
+        XCTAssertEqual(savedFiles.count, 1)
+
+        // 2. In-flight ScreenshotService persistence also delays termination until finished.
+        let token = screenshot.persistenceTracker.begin()
+        XCTAssertEqual(app.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+        XCTAssertEqual(terminationReplies, [true])
+        token.end()
+        XCTAssertEqual(terminationReplies, [true, true])
+
+        // 3. When idle, terminates immediately.
+        XCTAssertEqual(app.applicationShouldTerminate(NSApplication.shared), .terminateNow)
+
+        // A save exceeding the quit timeout stays active. Its eventual result
+        // must not reply to the timed-out quit a second time.
+        let slowSave = screenshot.persistenceTracker.begin()
+        XCTAssertEqual(app.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+        try await waitUntil { terminationReplies.count == 3 }
+        XCTAssertEqual(terminationReplies, [true, true, false])
+        XCTAssertTrue(screenshot.hasInFlightPersistence)
+        slowSave.end()
+        XCTAssertEqual(terminationReplies, [true, true, false])
+        XCTAssertEqual(app.applicationShouldTerminate(NSApplication.shared), .terminateNow)
+
+        // A save can be submitted by a different workflow after Quit starts.
+        let firstSave = screenshot.persistenceTracker.begin()
+        XCTAssertEqual(app.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+        scratchpad.open(date: Date(timeIntervalSince1970: 1_790_000_000))
+        scratchpad.handleNoteAction(.save(text: "Submitted during Quit"))
+        firstSave.end()
+        XCTAssertEqual(terminationReplies, [true, true, false])
+        XCTAssertEqual(pendingNoteSaves.count, 1)
+        pendingNoteSaves.removeFirst()()
+        XCTAssertEqual(terminationReplies, [true, true, false, true])
+    }
+
+    func testApplicationShouldTerminateCancelsWhenInFlightSaveFailsAndAllowsLaterQuit() async throws {
+        _ = NSApplication.shared
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let store = SettingsStore(fileURL: root.appendingPathComponent("settings.json"))
+        let backup = BackupService(backupsDirectory: root.appendingPathComponent("backups"))
+        let clipboard = ClipboardService(cacheDirectory: root.appendingPathComponent("cache"), pasteboardWriter: { _ in true })
+        let sound = ScreenshotSoundPlayer(locateResource: { nil })
+        let hotKeys = HotKeyService(registerHotKey: { _, _, _ in EventHotKeyRef(bitPattern: 1) }, unregisterHotKey: { _ in })
+        let recording = ScreenRecordingService()
+
+        // Make desktop a regular file so Scratchpad's background write fails on disk.
+        let blockedNotesPath = root.appendingPathComponent("blocked-notes-file")
+        try Data("not a directory".utf8).write(to: blockedNotesPath)
+
+        var pendingNoteSaves: [() -> Void] = []
+        var noteErrors: [String] = []
+        let scratchpad = ScratchpadService(
+            clipboardService: clipboard,
+            drawingEditorEnabled: false,
+            desktopDirectory: blockedNotesPath,
+            showNote: { _ in },
+            showRename: { _ in },
+            showEditor: { _ in },
+            errorPresenter: { title, _ in noteErrors.append(title) },
+            confirmDiscard: { true },
+            runInBackground: { pendingNoteSaves.append($0) },
+            deliverOnMain: { work in MainActor.assumeIsolated(work) }
+        )
+        let screenshot = ScreenshotService(
+            settingsStore: store,
+            backupService: backup,
+            clipboardService: clipboard,
+            desktopDirectory: root.appendingPathComponent("desktop"),
+            soundPlayer: sound,
+            workflowPresenter: { _ in },
+            errorPresenter: { _, _ in }
+        )
+
+        var terminationReplies: [Bool] = []
+        let app = AppDelegate(
+            settingsStore: store,
+            makeServices: { _ in
+                .init(backup: backup, clipboard: clipboard, screenshot: screenshot,
+                      scratchpad: scratchpad, hotKeys: hotKeys, recording: recording, sound: sound)
+            },
+            presentation: .init(
+                tray: { TrayService(button: NSButton(), onShowSettings: $0, onQuit: {}) },
+                welcome: { _ in },
+                video: { _ in },
+                settings: { _ in },
+                terminationReply: { terminationReplies.append($0) }
+            ),
+            terminationWaitTimeout: 5
+        )
+        app.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+        await sound.flush()
+
+        // 1. Failing in-flight Scratchpad save must cancel pending termination (reply false).
+        scratchpad.open(date: Date(timeIntervalSince1970: 1_790_000_000))
+        scratchpad.handleNoteAction(.save(text: "Important unsaved note"))
+        XCTAssertTrue(scratchpad.hasInFlightPersistence)
+        XCTAssertEqual(app.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+        XCTAssertTrue(terminationReplies.isEmpty)
+
+        XCTAssertEqual(pendingNoteSaves.count, 1)
+        pendingNoteSaves.removeFirst()()
+        XCTAssertEqual(noteErrors, ["Couldn't save note"])
+        XCTAssertEqual(scratchpad.presentedPanel, .note, "Editor must remain open after save failure")
+        XCTAssertEqual(terminationReplies, [false], "Failed in-flight save must cancel pending quit")
+
+        // 2. A failing Screenshot persistence token also cancels quit, while a succeeding one allows it.
+        let failingToken = screenshot.persistenceTracker.begin()
+        XCTAssertEqual(app.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+        failingToken.finish(succeeded: false)
+        XCTAssertEqual(terminationReplies, [false, false])
+
+        let succeedingToken = screenshot.persistenceTracker.begin()
+        XCTAssertEqual(app.applicationShouldTerminate(NSApplication.shared), .terminateLater)
+        succeedingToken.finish(succeeded: true)
+        XCTAssertEqual(terminationReplies, [false, false, true])
+
+        // 3. Once idle, a subsequent Quit works normally.
+        XCTAssertEqual(app.applicationShouldTerminate(NSApplication.shared), .terminateNow)
+    }
 }

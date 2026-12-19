@@ -95,9 +95,9 @@ final class ShortcutRecorderView: NSControl {
             return
         }
 
-        let carbonFlags = HotKeyService.carbonModifierFlags(from: event.modifierFlags)
+        let carbonFlags = HotKeyService.carbonModifierFlags(from: event.modifierFlags.subtracting(.capsLock))
 
-        // Require at least one standard modifier (cmd/opt/ctrl/shift/caps).
+        // Require at least one standard modifier (cmd/opt/ctrl/shift).
         if carbonFlags == 0 {
             rejectKey()
             return

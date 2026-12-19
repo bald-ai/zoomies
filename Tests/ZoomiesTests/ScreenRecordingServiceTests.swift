@@ -464,4 +464,85 @@ final class ScreenRecordingServiceTests: XCTestCase {
         XCTAssertEqual(fixture.stream.stopCount, 1)
         XCTAssertEqual(fixture.saved.count, 1)
     }
+
+    @MainActor
+    func testTrayServiceDeduplicatesRecordingStatusButtonMutations() {
+        final class CountingButton: NSButton {
+            var titleMutations = 0
+            override var attributedTitle: NSAttributedString {
+                get { super.attributedTitle }
+                set {
+                    titleMutations += 1
+                    super.attributedTitle = newValue
+                }
+            }
+        }
+
+        let button = CountingButton()
+        let tray = TrayService(button: button, onShowSettings: {}, onQuit: {})
+        button.titleMutations = 0
+
+        tray.updateRecording(state: .idle, elapsed: 0)
+        tray.updateRecording(state: .idle, elapsed: 0)
+        XCTAssertEqual(button.titleMutations, 1, "Repeated idle updates must be deduplicated")
+
+        tray.updateRecording(state: .recording, elapsed: 1.0)
+        tray.updateRecording(state: .recording, elapsed: 1.1)
+        tray.updateRecording(state: .recording, elapsed: 1.9)
+        XCTAssertEqual(button.titleMutations, 2, "Sub-second elapsed ticks within the same integer second must not mutate the status button")
+        XCTAssertEqual(button.attributedTitle.string, "1")
+
+        tray.updateRecording(state: .recording, elapsed: 2.0)
+        XCTAssertEqual(button.titleMutations, 3, "Advancing to the next displayed second should update the button once")
+        XCTAssertEqual(button.attributedTitle.string, "2")
+    }
+
+    @MainActor
+    func testStopAfterStartCaptureCompletedBeforeWriterStartFinishesWithoutWedging() async throws {
+        guard #available(macOS 15, *) else { throw XCTSkip("Requires recording support") }
+        let fixture = try RecordingFixture()
+        defer { fixture.cleanup() }
+        fixture.service.start()
+        try await waitUntil { fixture.stream.startInvoked }
+        let session = try XCTUnwrap(fixture.session)
+
+        // Complete startCapture() while writer has not yet fired recordingOutputDidStartRecording.
+        fixture.stream.completeStart()
+        try await waitUntil { session.startCaptureCompleted }
+        XCTAssertEqual(fixture.service.state, .starting)
+
+        // Calling stop() in this post-startCapture, pre-writer-start window must drive runFinish.
+        fixture.stream.onStop = { fixture.service.handleRecordingDidFinish(sessionID: session.id) }
+        fixture.service.stop()
+        XCTAssertEqual(fixture.service.state, .stopping)
+        try await waitUntil { fixture.stream.stopContinuation != nil }
+        fixture.stream.completeStop()
+        try await waitUntil { fixture.service.state == .idle }
+        XCTAssertEqual(fixture.stream.stopCount, 1)
+        XCTAssertEqual(fixture.saved.count, 1)
+        XCTAssertTrue(fixture.errors.isEmpty)
+    }
+
+    @MainActor
+    func testStreamDidStopDuringStartingStopsAndReturnsToIdle() async throws {
+        guard #available(macOS 15, *) else { throw XCTSkip("Requires recording support") }
+        let fixture = try RecordingFixture()
+        defer { fixture.cleanup() }
+        fixture.service.start()
+        try await waitUntil { fixture.stream.startInvoked }
+        let session = try XCTUnwrap(fixture.session)
+
+        fixture.stream.completeStart()
+        try await waitUntil { session.startCaptureCompleted }
+        XCTAssertEqual(fixture.service.state, .starting)
+
+        // Unexpected stream error arriving while still in .starting must unwind to .idle.
+        fixture.stream.stopError = NSError(domain: "stream", code: 42)
+        fixture.service.handleStreamDidStop(sessionID: session.id, error: NSError(domain: "stream", code: 42))
+        XCTAssertEqual(fixture.service.state, .stopping)
+        try await waitUntil { fixture.service.state == .idle }
+        XCTAssertEqual(fixture.stream.stopCount, 1)
+        XCTAssertTrue(fixture.saved.isEmpty)
+        XCTAssertEqual(fixture.errors, ["Recording failed"])
+    }
 }

@@ -84,6 +84,20 @@ final class InkNoteModelTests: XCTestCase {
         XCTAssertEqual(PNGMetadata.extractInkNote(fromPNG: again), document)
         XCTAssertEqual(again.count, first.count, "Saving again replaces the note chunk instead of stacking another")
         XCTAssertNil(PNGMetadata.extractInkNote(fromPNG: png))
+
+        // Invalid document (version 1 or > maximumMarkers) must be rejected by embed.
+        var badVersion = document
+        badVersion.version = 1
+        XCTAssertNil(PNGMetadata.embed(intoPNG: png, inkNote: badVersion))
+
+        var tooManyMarkers = document
+        tooManyMarkers.markers = (1...(InkNoteDocument.maximumMarkers + 1)).map {
+            .init(number: $0, x: 10, y: 10, color: "#ff3b30")
+        }
+        XCTAssertNil(PNGMetadata.embed(intoPNG: png, inkNote: tooManyMarkers))
+
+        // Chunk exceeding maxChunkBytes must be rejected by embed.
+        XCTAssertNil(PNGMetadata.embed(intoPNG: png, inkNote: document, maxChunkBytes: 32))
     }
 }
 
@@ -192,6 +206,19 @@ final class InkNoteKeymapTests: XCTestCase {
         XCTAssertNil(command(kVK_ANSI_S, "s", .command), "Saving is Enter, as in the screenshot editor")
         XCTAssertNil(command(kVK_ANSI_W, "w", .command))
         XCTAssertNil(command(kVK_Tab, "\t"))
+    }
+
+    func testClipboardShortcutsAreDisabledInDrawModeAndEnabledInTypeMode() {
+        let clipboardCases: [(Int, String, InkNoteKeymap.Command)] = [
+            (kVK_ANSI_A, "a", .selectAll),
+            (kVK_ANSI_C, "c", .copy),
+            (kVK_ANSI_X, "x", .cut),
+            (kVK_ANSI_V, "v", .paste)
+        ]
+        for (key, chars, expected) in clipboardCases {
+            XCTAssertNil(command(key, chars, .command, drawing: true), "Draw mode must ignore Cmd+\(chars)")
+            XCTAssertEqual(command(key, chars, .command, drawing: false), expected, "Type mode must allow Cmd+\(chars)")
+        }
     }
 }
 
@@ -492,5 +519,288 @@ final class InkNoteEditorTests: XCTestCase {
             XCTAssertFalse(badge.frame.intersects(help.frame))
             for other in badges.dropFirst(i + 1) { XCTAssertFalse(badge.frame.intersects(other.frame)) }
         }
+    }
+
+    func testUndoHistoryIsCappedAtFiftyLevels() {
+        let editor = editor()
+        defer { editor.window?.close() }
+        XCTAssertEqual(editor.history.levelsOfUndo, 50)
+    }
+
+    func testTypingWithoutHeightChangeDoesNotForceFullTextViewRedraw() throws {
+        var doc = InkNoteDocument(note: "Hello")
+        doc.items = [.init(stroke: InkStroke(tool: .pen, color: "#ff3b30", width: 3.2,
+                                             points: [InkPoint(x: 0, y: 0, pressure: -1), InkPoint(x: 50, y: 50, pressure: -1)]),
+                           x: 20, y: 20)]
+        let editor = editor(doc)
+        defer { editor.window?.close() }
+        editor.perform(.type)
+        // First settle layout once after window?.layoutIfNeeded() changed scrollView.contentSize,
+        // then simulate typing on the same line (no height/minSize change).
+        editor.textDidChange(Notification(name: NSText.didChangeNotification, object: editor.textView))
+        editor.textView.string = "Hello!"
+        if let lm = editor.textView.layoutManager, let tc = editor.textView.textContainer {
+            lm.ensureLayout(for: tc)
+        }
+        let fullRedrawsBefore = editor.textView.fullRedrawRequests
+        editor.textDidChange(Notification(name: NSText.didChangeNotification, object: editor.textView))
+        XCTAssertEqual(editor.textView.fullRedrawRequests, fullRedrawsBefore,
+                       "Typing on the same line must not force a full textView redraw")
+    }
+
+    func testInkNoteRendererDirtyRectSkipsStrokesOutsideDirtyRegion() throws {
+        var doc = InkNoteDocument(note: "")
+        doc.items = [
+            .init(stroke: InkStroke(tool: .shape, color: "#ff0000", width: 6,
+                                    points: [InkPoint(x: 0, y: 0, pressure: -1), InkPoint(x: 40, y: 0, pressure: -1)]),
+                  x: 10, y: 10),
+            .init(stroke: InkStroke(tool: .shape, color: "#00ff00", width: 6,
+                                    points: [InkPoint(x: 0, y: 0, pressure: -1), InkPoint(x: 40, y: 0, pressure: -1)]),
+                  x: 200, y: 200)
+        ]
+        let rep = try XCTUnwrap(ImageSafety.makeBitmapRep(pixelsWide: 300, pixelsHigh: 300))
+        let bitmapCtx = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: rep))
+        let cg = bitmapCtx.cgContext
+        cg.translateBy(x: 0, y: 300)
+        cg.scaleBy(x: 1, y: -1)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
+        // Draw with a dirtyRect covering only the first stroke; second stroke at (200,200) must be culled.
+        InkNoteRenderer.draw(doc, dirtyRect: CGRect(x: 0, y: 0, width: 80, height: 40), drawsText: false)
+        NSGraphicsContext.restoreGraphicsState()
+
+        let firstPixel = try XCTUnwrap(rep.colorAt(x: 25, y: 10)?.usingColorSpace(.sRGB))
+        XCTAssertGreaterThan(firstPixel.redComponent, 0.8)
+        let culledPixel = try XCTUnwrap(rep.colorAt(x: 215, y: 200)?.usingColorSpace(.sRGB))
+        XCTAssertLessThan(culledPixel.alphaComponent, 0.05, "Stroke outside dirtyRect must be culled")
+    }
+
+    func testDrawModeBlocksTextViewClipboardMutations() throws {
+        let editor = editor(InkNoteDocument(note: "Keep this text"))
+        defer { editor.window?.close() }
+        XCTAssertEqual(editor.mode, .draw)
+        editor.textView.setSelectedRange(NSRange(location: 0, length: 4))
+        editor.textView.cut(nil)
+        XCTAssertEqual(editor.textView.string, "Keep this text", "Cut must not mutate text while in draw mode")
+        let cmdV = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
+                                                  timestamp: 0, windowNumber: 0, context: nil,
+                                                  characters: "v", charactersIgnoringModifiers: "v",
+                                                  isARepeat: false, keyCode: UInt16(kVK_ANSI_V)))
+        XCTAssertFalse(editor.handleKey(cmdV), "Cmd+V must not fire paste command in draw mode")
+        XCTAssertEqual(editor.textView.string, "Keep this text")
+    }
+
+    func testTextViewEnforcesMaximumNoteLengthForInsertAndPaste() {
+        var doc = InkNoteDocument(note: "\n\n\n1: marker note")
+        doc.markers = [.init(number: 1, x: 20, y: 20, color: "#ff3b30")]
+        let editor = editor(doc)
+        defer { editor.window?.close() }
+        editor.perform(.type)
+
+        let overLimit = String(repeating: "x", count: InkNoteDocument.maximumNoteLength + 50)
+        editor.textView.insertText(overLimit, replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertEqual(editor.textView.string, "", "Insertion exceeding maximumNoteLength must be rejected")
+        XCTAssertTrue(editor.noteDocument.isSafeToRestore)
+
+        // Insert right up to the safe budget leaving room for marker lines ("\n\n\n1: marker note").
+        let markerOverhead = "\n\n\n1: marker note".count
+        let exactFit = String(repeating: "a", count: InkNoteDocument.maximumNoteLength - markerOverhead)
+        editor.textView.insertText(exactFit, replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertEqual(editor.textView.string.count, exactFit.count)
+        XCTAssertEqual(editor.noteDocument.note.count, InkNoteDocument.maximumNoteLength)
+        XCTAssertTrue(editor.noteDocument.isSafeToRestore)
+
+        // One more character must be rejected because joined note would exceed maximumNoteLength.
+        editor.textView.insertText("b", replacementRange: NSRange(location: exactFit.count, length: 0))
+        XCTAssertEqual(editor.textView.string.count, exactFit.count)
+        XCTAssertTrue(editor.noteDocument.isSafeToRestore)
+    }
+
+    func testMidDragUndoClearAndModeSwitchDoNotCrashOnSubsequentDrag() throws {
+        // 1. Mid-drag marker + Undo
+        do {
+            let editor = editor()
+            defer { editor.window?.close() }
+            editor.perform(.tool(.marker))
+            try click(editor, CGPoint(x: 100, y: 100))
+            settle()
+            editor.canvasMouseDown(try mouse(editor, .leftMouseDown, CGPoint(x: 100, y: 100)))
+            editor.perform(.undo)
+            editor.canvasMouseDragged(try mouse(editor, .leftMouseDragged, CGPoint(x: 180, y: 160)))
+            editor.canvasMouseUp(try mouse(editor, .leftMouseUp, CGPoint(x: 180, y: 160)))
+            XCTAssertTrue(editor.noteDocument.markers.isEmpty)
+        }
+
+        // 2. Mid-drag selected shape + Clear
+        do {
+            let editor = editor()
+            defer { editor.window?.close() }
+            editor.perform(.tool(.rectangle))
+            try drag(editor, from: CGPoint(x: 100, y: 100), to: CGPoint(x: 200, y: 160))
+            settle()
+            editor.perform(.tool(.select))
+            editor.canvasMouseDown(try mouse(editor, .leftMouseDown, CGPoint(x: 150, y: 102)))
+            XCTAssertEqual(editor.selection, .item(0))
+            editor.perform(.clearInk)
+            editor.canvasMouseDragged(try mouse(editor, .leftMouseDragged, CGPoint(x: 220, y: 180)))
+            editor.canvasMouseUp(try mouse(editor, .leftMouseUp, CGPoint(x: 220, y: 180)))
+            XCTAssertTrue(editor.noteDocument.items.isEmpty)
+        }
+
+        // 3. Mid-drag marker + mode switch to Type
+        do {
+            let editor = editor()
+            defer { editor.window?.close() }
+            editor.perform(.tool(.marker))
+            try click(editor, CGPoint(x: 100, y: 100))
+            settle()
+            editor.canvasMouseDown(try mouse(editor, .leftMouseDown, CGPoint(x: 100, y: 100)))
+            editor.setMode(.type)
+            editor.canvasMouseDragged(try mouse(editor, .leftMouseDragged, CGPoint(x: 250, y: 250)))
+            editor.canvasMouseUp(try mouse(editor, .leftMouseUp, CGPoint(x: 250, y: 250)))
+            XCTAssertEqual(editor.noteDocument.markers.first?.x ?? 0, 100, accuracy: 0.01)
+        }
+    }
+
+    func testInterruptingEraserSweepAndMarkerDragRegistersUndoAndDropsErasedMarkerLines() throws {
+        // 1. Mid-eraser-sweep interrupted by switching tool -> registers undo AND strips marker line.
+        do {
+            let editor = editor()
+            defer { editor.window?.close() }
+            editor.perform(.tool(.marker))
+            try click(editor, CGPoint(x: 120, y: 120))
+            editor.setMarkerNote(1, text: "erase me")
+            settle()
+            XCTAssertEqual(editor.noteDocument.markers.count, 1)
+            XCTAssertEqual(editor.noteBar.text, "1: erase me")
+
+            editor.perform(.tool(.eraser))
+            editor.canvasMouseDown(try mouse(editor, .leftMouseDown, CGPoint(x: 120, y: 120)))
+            XCTAssertTrue(editor.noteDocument.markers.isEmpty, "Eraser removes marker live during sweep")
+
+            // Switch tool before mouseUp!
+            editor.setTool(.pen)
+            settle()
+            XCTAssertEqual(editor.noteDocument.note, "", "Erased marker's note line must be removed on tool switch")
+            XCTAssertTrue(editor.noteBar.isHidden)
+            XCTAssertTrue(editor.history.canUndo, "Interrupted eraser sweep must register an undo step")
+
+            editor.undo()
+            XCTAssertEqual(editor.noteDocument.markers.count, 1, "Undo must restore the erased marker")
+            XCTAssertEqual(editor.noteDocument.note, "1: erase me", "Undo must restore the erased marker's note line")
+            XCTAssertEqual(editor.noteBar.text, "1: erase me")
+        }
+
+        // 2. Mid-marker-drag interrupted by switching mode -> commits move with undo step.
+        do {
+            let editor = editor()
+            defer { editor.window?.close() }
+            editor.perform(.tool(.marker))
+            try click(editor, CGPoint(x: 100, y: 100))
+            settle()
+
+            editor.canvasMouseDown(try mouse(editor, .leftMouseDown, CGPoint(x: 100, y: 100)))
+            editor.canvasMouseDragged(try mouse(editor, .leftMouseDragged, CGPoint(x: 200, y: 160)))
+            XCTAssertEqual(editor.noteDocument.markers.first?.x ?? 0, 200, accuracy: 0.5)
+
+            // Switch mode before mouseUp!
+            editor.setMode(.type)
+            settle()
+            XCTAssertEqual(editor.noteDocument.markers.first?.x ?? 0, 200, accuracy: 0.5)
+            XCTAssertTrue(editor.history.canUndo)
+
+            editor.undo()
+            XCTAssertEqual(editor.noteDocument.markers.first?.x ?? 0, 100, accuracy: 0.5,
+                           "Undo after mode-interrupted drag must restore original marker position")
+        }
+
+        // 3. Mid-drag Undo cancels in-progress drag cleanly without losing the marker.
+        do {
+            let editor = editor()
+            defer { editor.window?.close() }
+            editor.perform(.tool(.marker))
+            try click(editor, CGPoint(x: 100, y: 100))
+            settle()
+
+            editor.canvasMouseDown(try mouse(editor, .leftMouseDown, CGPoint(x: 100, y: 100)))
+            editor.canvasMouseDragged(try mouse(editor, .leftMouseDragged, CGPoint(x: 220, y: 180)))
+            editor.perform(.undo)
+            XCTAssertEqual(editor.noteDocument.markers.count, 1, "Mid-drag Cmd+Z should cancel the drag first")
+            XCTAssertEqual(editor.noteDocument.markers.first?.x ?? 0, 100, accuracy: 0.5)
+
+            editor.perform(.undo)
+            XCTAssertTrue(editor.noteDocument.markers.isEmpty, "Next Cmd+Z undoes placing the marker")
+        }
+
+        // 4. Mid-eraser-sweep Clear restores pre-sweep document on Undo.
+        do {
+            let editor = editor()
+            defer { editor.window?.close() }
+            editor.perform(.tool(.marker))
+            try click(editor, CGPoint(x: 120, y: 120))
+            editor.setMarkerNote(1, text: "keep on undo")
+            settle()
+            let beforeSweep = editor.noteDocument
+
+            editor.perform(.tool(.eraser))
+            editor.canvasMouseDown(try mouse(editor, .leftMouseDown, CGPoint(x: 120, y: 120)))
+            editor.perform(.clearInk)
+            settle()
+            XCTAssertTrue(editor.noteDocument.markers.isEmpty)
+            XCTAssertEqual(editor.noteDocument.note, "")
+
+            editor.perform(.undo)
+            XCTAssertEqual(editor.noteDocument, beforeSweep,
+                           "Undoing Clear after mid-sweep interruption must restore the clean pre-sweep state")
+        }
+    }
+
+    func testEqualLengthReplacementOfTrailingSpaceAtLimitIsRejectedWhileShrinkingIsAllowed() {
+        var doc = InkNoteDocument(note: "\n\n\n1: marker note")
+        doc.markers = [.init(number: 1, x: 20, y: 20, color: "#ff3b30")]
+        let editor = editor(doc)
+        defer { editor.window?.close() }
+        editor.perform(.type)
+
+        let markerOverhead = "\n\n\n1: marker note".count
+        let exactFit = String(repeating: "a", count: InkNoteDocument.maximumNoteLength - markerOverhead)
+        editor.textView.insertText(exactFit, replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertEqual(editor.noteDocument.note.count, InkNoteDocument.maximumNoteLength)
+
+        // Appending a trailing space fits because joined note trims trailing whitespace.
+        editor.textView.insertText(" ", replacementRange: NSRange(location: exactFit.count, length: 0))
+        XCTAssertEqual(editor.textView.string.count, exactFit.count + 1)
+        XCTAssertEqual(editor.noteDocument.note.count, InkNoteDocument.maximumNoteLength)
+
+        // Equal-length replacement of that trailing space with a letter would push joined length to 10,001 -> must be rejected!
+        let trailingSpaceRange = NSRange(location: exactFit.count, length: 1)
+        XCTAssertFalse(editor.textView.shouldChangeText(in: trailingSpaceRange, replacementString: "b"),
+                       "Equal-length replacement turning trailing whitespace into non-whitespace must be rejected at limit")
+        editor.textView.insertText("b", replacementRange: trailingSpaceRange)
+        XCTAssertEqual(editor.noteDocument.note.count, InkNoteDocument.maximumNoteLength)
+        XCTAssertTrue(editor.noteDocument.isSafeToRestore)
+
+        // Deleting/shrinking an already oversized note must remain allowed so the user can repair it.
+        editor.textView.string = String(repeating: "z", count: InkNoteDocument.maximumNoteLength + 5)
+        XCTAssertFalse(editor.textView.shouldChangeText(in: NSRange(location: 0, length: 1), replacementString: "q"),
+                       "Non-shrinking edit on an already oversized note must be rejected")
+        XCTAssertTrue(editor.textView.shouldChangeText(in: NSRange(location: 0, length: 1), replacementString: ""),
+                      "Deleting from an already oversized note must be allowed")
+    }
+
+    func testEditorCapsMarkersAtInkNoteDocumentMaximumMarkers() {
+        var doc = InkNoteDocument(note: "Many markers")
+        doc.markers = (1...InkNoteDocument.maximumMarkers).map {
+            .init(number: $0, x: CGFloat($0 % 50) * 10, y: CGFloat($0 / 50) * 10, color: "#ff3b30")
+        }
+        let editor = editor(doc)
+        defer { editor.window?.close() }
+        XCTAssertEqual(editor.noteDocument.markers.count, InkNoteDocument.maximumMarkers)
+        XCTAssertTrue(editor.noteDocument.isSafeToRestore)
+
+        editor.addMarker(at: CGPoint(x: 200, y: 200))
+        XCTAssertEqual(editor.noteDocument.markers.count, InkNoteDocument.maximumMarkers,
+                       "Editor must not allow adding a marker past InkNoteDocument.maximumMarkers")
+        XCTAssertTrue(editor.noteDocument.isSafeToRestore)
     }
 }

@@ -6,6 +6,41 @@ import AppKit
 /// composites. The save workflow rebuilds one directly from persisted state so
 /// an annotated image can be re-rendered without constructing an editor view.
 struct EditorDrawing {
+    /// Thread-safe lazily populated PNG byte cache attached to pasted image
+    /// items so repeated `editableState()` calls never re-encode the same image.
+    final class CachedPNG: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data: Data?
+
+        init(_ data: Data? = nil) {
+            self.data = data
+        }
+
+        var cachedData: Data? {
+            lock.lock()
+            defer { lock.unlock() }
+            return data
+        }
+
+        func getOrEncode(_ encode: () -> Data?) -> Data? {
+            lock.lock()
+            if let data {
+                lock.unlock()
+                return data
+            }
+            lock.unlock()
+            guard let encoded = encode() else { return nil }
+            lock.lock()
+            if let existing = data {
+                lock.unlock()
+                return existing
+            }
+            data = encoded
+            lock.unlock()
+            return encoded
+        }
+    }
+
     /// Committed annotation kinds, in draw order.
     enum Item {
         case pen(points: [NSPoint], color: NSColor, lineWidth: CGFloat)
@@ -14,7 +49,7 @@ struct EditorDrawing {
         case ellipse(rect: NSRect, color: NSColor, lineWidth: CGFloat)
         case text(TextItem)
         case marker(MarkerItem)
-        case image(image: NSImage, rect: NSRect)
+        case image(image: NSImage, rect: NSRect, pngCache: CachedPNG = CachedPNG())
         case erase(rect: NSRect)
     }
 
@@ -74,6 +109,83 @@ extension EditorDrawing {
                                                       byY: baseImageOrigin.y - savedBaseImageOrigin.y)
         }
         self.items = restored
+    }
+}
+
+/// In-memory editor session snapshot retained while switching between Editor
+/// and Note panels so round-trips avoid PNG encoding and decoding until disk
+/// persistence actually happens.
+struct EditorDraft {
+    var drawing: EditorDrawing
+    var baseImagePNGCache: Data?
+
+    /// Captures immutable `CGImage` / value snapshots on the main thread so
+    /// building the serialized `EditorCanvasState` (including PNG encoding) can
+    /// execute safely off the main thread.
+    func makeStateSnapshot() -> EditorStateSnapshot {
+        let baseSnapshot: (cgImage: CGImage, pointSize: NSSize)? = baseImagePNGCache == nil
+            ? ImageEncoding.snapshotCGImage(from: drawing.baseImage)
+            : nil
+        let itemSnapshots: [EditorStateSnapshot.ItemSnapshot] = drawing.items.compactMap { item in
+            switch item {
+            case .image(let image, let rect, let pngCache):
+                if let cached = pngCache.cachedData {
+                    return .ready(.image(pngData: cached, rect: EditorCanvasState.Rect(rect)))
+                }
+                guard let snap = ImageEncoding.snapshotCGImage(from: image) else { return nil }
+                return .pendingImage(cgImage: snap.cgImage,
+                                     pointSize: snap.pointSize,
+                                     rect: EditorCanvasState.Rect(rect),
+                                     pngCache: pngCache)
+            default:
+                return item.stateItem.map(EditorStateSnapshot.ItemSnapshot.ready)
+            }
+        }
+        return EditorStateSnapshot(baseImagePNG: baseImagePNGCache,
+                                   baseImageCG: baseSnapshot?.cgImage,
+                                   baseImagePointSize: baseSnapshot?.pointSize ?? drawing.baseImage.size,
+                                   baseImageOrigin: EditorCanvasState.Point(drawing.baseImageOrigin),
+                                   items: itemSnapshots)
+    }
+}
+
+/// Thread-safe snapshot of an `EditorDraft` that can build `EditorCanvasState`
+/// (including PNG encoding) off the main thread.
+struct EditorStateSnapshot: @unchecked Sendable {
+    enum ItemSnapshot {
+        case ready(EditorCanvasState.Item)
+        case pendingImage(cgImage: CGImage, pointSize: NSSize, rect: EditorCanvasState.Rect, pngCache: EditorDrawing.CachedPNG)
+    }
+
+    let baseImagePNG: Data?
+    let baseImageCG: CGImage?
+    let baseImagePointSize: NSSize
+    let baseImageOrigin: EditorCanvasState.Point
+    let items: [ItemSnapshot]
+
+    func buildState() -> EditorCanvasState? {
+        let basePNG: Data
+        if let cached = baseImagePNG {
+            basePNG = cached
+        } else if let cg = baseImageCG,
+                  let encoded = ImageEncoding.pngData(from: cg, pointSize: baseImagePointSize) {
+            basePNG = encoded
+        } else {
+            return nil
+        }
+
+        let resolvedItems: [EditorCanvasState.Item] = items.compactMap { item in
+            switch item {
+            case .ready(let ready):
+                return ready
+            case .pendingImage(let cg, let pointSize, let rect, let pngCache):
+                guard let data = pngCache.getOrEncode({ ImageEncoding.pngData(from: cg, pointSize: pointSize) }) else {
+                    return nil
+                }
+                return .image(pngData: data, rect: rect)
+            }
+        }
+        return EditorCanvasState(baseImagePNG: basePNG, baseImageOrigin: baseImageOrigin, items: resolvedItems)
     }
 }
 
@@ -201,7 +313,7 @@ enum EditorImageRenderer {
             drawText(item)
         case .marker(let item):
             drawMarker(item, isPreview: false)
-        case .image(let image, let rect):
+        case .image(let image, let rect, _):
             drawImage(image, in: rect)
         case .erase(let rect):
             drawErase(rect)
@@ -220,8 +332,8 @@ enum EditorImageRenderer {
         rect.fill(using: .destinationOut)
     }
 
-    static func drawPen(points: [NSPoint], color: NSColor, lineWidth: CGFloat, isPreview: Bool) {
-        guard points.count > 1 else { return }
+    static func penBezierPath(for points: [NSPoint], lineWidth: CGFloat) -> NSBezierPath? {
+        guard points.count > 1 else { return nil }
 
         let path = NSBezierPath()
         path.lineWidth = lineWidth
@@ -242,9 +354,17 @@ enum EditorImageRenderer {
                 path.line(to: last)
             }
         }
+        return path
+    }
 
+    static func drawPen(path: NSBezierPath, color: NSColor, isPreview: Bool) {
         (isPreview ? color.withAlphaComponent(0.7) : color).setStroke()
         path.stroke()
+    }
+
+    static func drawPen(points: [NSPoint], color: NSColor, lineWidth: CGFloat, isPreview: Bool) {
+        guard let path = penBezierPath(for: points, lineWidth: lineWidth) else { return }
+        drawPen(path: path, color: color, isPreview: isPreview)
     }
 
     static func drawRect(_ rect: NSRect, color: NSColor, lineWidth: CGFloat, isPreview: Bool) {
@@ -439,7 +559,7 @@ enum EditorImageRenderer {
             return textBounds(for: textItem)
         case .marker(let markerItem):
             return markerBounds(for: markerItem)
-        case .image(_, let rect), .erase(let rect):
+        case .image(_, let rect, _), .erase(let rect):
             return rect
         }
     }
@@ -529,8 +649,8 @@ enum EditorImageRenderer {
         case .marker(var markerItem):
             markerItem.center = shiftedPoint(markerItem.center, byX: dx, byY: dy)
             return .marker(markerItem)
-        case .image(let image, let rect):
-            return .image(image: image, rect: shiftedRect(rect, byX: dx, byY: dy))
+        case .image(let image, let rect, let pngCache):
+            return .image(image: image, rect: shiftedRect(rect, byX: dx, byY: dy), pngCache: pngCache)
         case .erase(let rect):
             return .erase(rect: shiftedRect(rect, byX: dx, byY: dy))
         }
@@ -567,7 +687,7 @@ extension EditorDrawing.Item {
                                                     diameter: marker.diameter))
         case .image(let pngData, let rect):
             guard let image = NSImage(data: pngData) else { return nil }
-            self = .image(image: image, rect: rect.nsRect)
+            self = .image(image: image, rect: rect.nsRect, pngCache: EditorDrawing.CachedPNG(pngData))
         case .erase(let rect):
             self = .erase(rect: rect.nsRect)
         }
@@ -602,8 +722,8 @@ extension EditorDrawing.Item {
                                                     center: EditorCanvasState.Point(marker.center),
                                                     color: EditorCanvasState.Color(marker.color),
                                                     diameter: marker.diameter))
-        case .image(let image, let rect):
-            guard let pngData = ImageEncoding.pngData(from: image) else { return nil }
+        case .image(let image, let rect, let pngCache):
+            guard let pngData = pngCache.getOrEncode({ ImageEncoding.pngData(from: image) }) else { return nil }
             return .image(pngData: pngData, rect: EditorCanvasState.Rect(rect))
         case .erase(let rect):
             return .erase(rect: EditorCanvasState.Rect(rect))
