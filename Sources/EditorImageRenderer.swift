@@ -69,8 +69,7 @@ struct EditorDrawing {
         var number: Int
         var center: NSPoint
         var color: NSColor
-        /// Capsule height in canvas points; created with the same calculation
-        /// as text font size so markers scale identically under zoom/export.
+        /// Capsule height in canvas points, preserved when reopening a drawing.
         var diameter: CGFloat
     }
 
@@ -218,12 +217,14 @@ enum EditorImageRenderer {
         let pixelWidth = max(1, rawWidth)
         let pixelHeight = max(1, rawHeight)
 
-        guard let rep = ImageSafety.makeBitmapRep(pixelsWide: pixelWidth, pixelsHigh: pixelHeight),
-              let bitmapContext = NSGraphicsContext(bitmapImageRep: rep) else {
+        guard let rep = ImageSafety.makeBitmapRep(pixelsWide: pixelWidth, pixelsHigh: pixelHeight) else {
             return NSImage(size: NSSize(width: 1, height: 1))
         }
-        // Map the point-sized canvas coordinates onto the pixel-sized backing.
+        // AppKit takes the points-to-pixels scale when it creates the context.
         rep.size = normalizedCrop.size
+        guard let bitmapContext = NSGraphicsContext(bitmapImageRep: rep) else {
+            return NSImage(size: NSSize(width: 1, height: 1))
+        }
 
         // Reproduce the canvas view's flipped (top-left origin) coordinate space
         // so the base image and annotations render exactly as they do on screen.

@@ -116,7 +116,7 @@ Pen, line, arrow, rectangle, ellipse, and Select drags can start anywhere in the
 
 Press `F` in the editor to use the numbered marker tool.
 
-New editor text and marker diameters grow with image width on a gentle curve: small captures stay readable, while full-screen captures avoid oversized annotations. Sizing is independent of window fit and zoom. Existing annotations retain their saved sizes.
+New text scales with image width. Numbered markers also account for image height on portrait screenshots and get a readability boost on small crops, limited by the space available. Window fit and zoom do not change the saved size. Existing annotations keep their original sizes.
 
 - Click on the image to stamp a numbered circle labeled `1`, then `2`, `3`, and so on. The outline and numeral use the current annotation color and the interior stays transparent so the image shows through; the circle widens instead of clipping for multi-digit numbers.
 - Drag an existing marker to move it or press `Delete` to remove it. Repeated clicks select the marker; number editing is currently disabled. Removing a marker never renumbers the others, and the next number continues past the highest existing marker.

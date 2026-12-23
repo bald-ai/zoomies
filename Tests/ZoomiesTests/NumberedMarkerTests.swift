@@ -240,7 +240,28 @@ final class NumberedMarkerTests: XCTestCase {
         XCTAssertEqual(markerNumbers(canvas), [1])
     }
 
-    func testMarkerDiameterMatchesTextFontSizeAtSameZoom() throws {
+    func testMarkerSizeOnSmallCropPhoneAndDesktopSurvivesReopening() throws {
+        for (width, height, expected) in [(176, 200, 35.2), (903, 2000, 62.77), (944, 796, 38.53)] {
+            let rep = try XCTUnwrap(ImageSafety.makeBitmapRep(pixelsWide: width, pixelsHigh: height))
+            let image = NSImage(size: rep.size)
+            image.addRepresentation(rep)
+            let canvas = EditorCanvasView(image: image)
+            canvas.setTool(.marker)
+            try click(canvas, at: NSPoint(x: 76, y: 72))
+            let first = try XCTUnwrap(markerItems(canvas).first)
+            XCTAssertEqual(first.diameter, expected, accuracy: 0.01, "\(width)×\(height)")
+
+            let state = try XCTUnwrap(canvas.editableState())
+            let reopened = EditorCanvasView(image: canvas.compositeImage(), initialState: state)
+            reopened.setTool(.marker)
+            try click(reopened, at: NSPoint(x: 106, y: 168))
+            let markers = try markerItems(reopened)
+            XCTAssertEqual(markers.map(\.number), [1, 2])
+            XCTAssertEqual(markers.map(\.diameter), [first.diameter, first.diameter])
+        }
+    }
+
+    func testTinyImageMarkerDiameterMatchesTextFontSizeAtSameZoom() throws {
         let canvas = EditorCanvasView(image: TestSupport.solidImage(width: 100, height: 80))
 
         // Commit a text item through the normal inline-editor flow so its
@@ -554,13 +575,30 @@ final class NumberedMarkerTests: XCTestCase {
     }
 
     func testMarkerRendersTransparentInteriorWithColoredOutlineAndNumeral() throws {
-        let canvas = EditorCanvasView(image: TestSupport.solidImage(width: 1000, height: 100, color: .systemBlue))
+        try checkMarkerRendering(scale: 1)
+        try checkMarkerRendering(scale: 2)
+    }
+
+    private func checkMarkerRendering(scale: Int) throws {
+        let bitmap = try XCTUnwrap(ImageSafety.makeBitmapRep(pixelsWide: 1000 * scale, pixelsHigh: 100 * scale))
+        let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        NSColor.systemBlue.setFill()
+        NSRect(origin: .zero, size: bitmap.size).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        bitmap.size = NSSize(width: 1000, height: 100)
+        let image = NSImage(size: bitmap.size)
+        image.addRepresentation(bitmap)
+        let canvas = EditorCanvasView(image: image)
         canvas.setColor(.systemRed)
         canvas.setTool(.marker)
         try click(canvas, at: NSPoint(x: 60, y: 50))
 
         let composite = canvas.compositeImage()
         let rep = try XCTUnwrap(composite.representations.compactMap { $0 as? NSBitmapImageRep }.first)
+        XCTAssertEqual(rep.pixelsWide, 1000 * scale)
+        XCTAssertEqual(rep.pixelsHigh, 100 * scale)
 
         // Marker center in canvas (60,50) maps into the export crop, which
         // starts at the base image origin (canvasEdgeInset = 24). Diameter is
@@ -579,7 +617,8 @@ final class NumberedMarkerTests: XCTestCase {
         var outlineRingFound = false
         for dy in -24...24 {
             for dx in -24...24 {
-                guard let pixel = rep.colorAt(x: centerX + dx, y: centerY + dy)?.usingColorSpace(.deviceRGB) else { continue }
+                guard let pixel = rep.colorAt(x: (centerX + dx) * scale,
+                                              y: (centerY + dy) * scale)?.usingColorSpace(.deviceRGB) else { continue }
                 let distance = (CGFloat(dx * dx + dy * dy)).squareRoot()
                 if distance < 12 {
                     if isBaseBlue(pixel) { interiorShowsImage = true }

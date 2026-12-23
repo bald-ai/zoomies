@@ -988,18 +988,23 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
         onPartialInvalidation?(dirty)
     }
 
-    private var defaultTextFontSize: CGFloat {
-        // Annotation size follows the image, not the editor window or zoom.
-        // A gentler curve keeps small captures readable without oversized
-        // annotations on full-screen captures. 1000 canvas units remains 40.
-        let size = 40 * pow(baseImage.size.width / 1000, 0.65)
+    /// Size in canvas points, independent of window fit and manual zoom.
+    private func annotationSize(for length: CGFloat) -> CGFloat {
+        let size = 40 * pow(length / 1000, 0.65)
         return min(max(size, 16), ImageSafetyLimits.runtime.maxFontSize)
     }
 
-    /// Marker diameter shares the text font-size calculation so markers scale
-    /// identically to text under canvas zoom and image export.
+    private var defaultTextFontSize: CGFloat {
+        annotationSize(for: baseImage.size.width)
+    }
+
     private var defaultMarkerDiameter: CGFloat {
-        defaultTextFontSize
+        let size = baseImage.size
+        // The numeral is half the diameter. Aim for at least 18-point type
+        // and count the long edge of phone captures. Limit the extra size
+        // on tiny crops and narrow strips without shrinking existing defaults.
+        let target = max(36, annotationSize(for: max(size.width, size.height)))
+        return max(defaultTextFontSize, min(target, min(size.width, size.height) / 5))
     }
 
     /// Next sequential marker number: one more than the highest existing
