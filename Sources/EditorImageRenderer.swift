@@ -204,6 +204,17 @@ enum EditorImageRenderer {
     /// Renders the base image and committed items into a new bitmap-backed
     /// image, cropped to `cropRect` in canvas coordinates.
     static func compositeImage(of drawing: EditorDrawing, croppingTo cropRect: NSRect) -> NSImage {
+        exportImage(of: drawing, croppingTo: cropRect) ?? NSImage(size: NSSize(width: 1, height: 1))
+    }
+
+    /// The whole drawing as one picture, or `nil` when its marks reach too far
+    /// from the image to fit in one. Saving uses this, so an oversized drawing
+    /// is reported instead of replacing the screenshot with a blank picture.
+    static func exportImage(of drawing: EditorDrawing) -> NSImage? {
+        exportImage(of: drawing, croppingTo: exportBounds(of: drawing))
+    }
+
+    private static func exportImage(of drawing: EditorDrawing, croppingTo cropRect: NSRect) -> NSImage? {
         let normalizedCrop = normalizedRect(cropRect)
 
         // Render at the base image's native pixel resolution rather than the
@@ -212,18 +223,15 @@ enum EditorImageRenderer {
         // passed through the editor. Drawing into an explicit bitmap keeps the
         // edited image at the same resolution it came in with.
         let pixelScale = baseImagePixelScale(of: drawing.baseImage)
-        let rawWidth = ImageSafety.pixelLength(normalizedCrop.width * pixelScale) ?? 0
-        let rawHeight = ImageSafety.pixelLength(normalizedCrop.height * pixelScale) ?? 0
-        let pixelWidth = max(1, rawWidth)
-        let pixelHeight = max(1, rawHeight)
-
-        guard let rep = ImageSafety.makeBitmapRep(pixelsWide: pixelWidth, pixelsHigh: pixelHeight) else {
-            return NSImage(size: NSSize(width: 1, height: 1))
+        guard let pixelWidth = ImageSafety.pixelLength(max(1, normalizedCrop.width * pixelScale)),
+              let pixelHeight = ImageSafety.pixelLength(max(1, normalizedCrop.height * pixelScale)),
+              let rep = ImageSafety.makeBitmapRep(pixelsWide: pixelWidth, pixelsHigh: pixelHeight) else {
+            return nil
         }
         // AppKit takes the points-to-pixels scale when it creates the context.
         rep.size = normalizedCrop.size
         guard let bitmapContext = NSGraphicsContext(bitmapImageRep: rep) else {
-            return NSImage(size: NSSize(width: 1, height: 1))
+            return nil
         }
 
         // Reproduce the canvas view's flipped (top-left origin) coordinate space

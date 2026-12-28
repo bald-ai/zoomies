@@ -293,6 +293,31 @@ final class ScreenRecordingServiceTests: XCTestCase {
     }
 
     @MainActor
+    func testWriterFailureStopsTheCaptureStream() async throws {
+        guard #available(macOS 15, *) else { throw XCTSkip("Requires recording support") }
+        for failsBeforeStartReturns in [false, true] {
+            let f = try RecordingFixture()
+            defer { f.cleanup() }
+            f.service.start()
+            try await waitUntil { f.stream.startInvoked }
+            let session = try XCTUnwrap(f.session)
+            f.service.handleRecordingDidStart(sessionID: session.id)
+            if !failsBeforeStartReturns {
+                f.stream.completeStart()
+                try await waitUntil { session.startCaptureCompleted }
+            }
+            f.service.handleRecordingDidFail(sessionID: session.id, error: NSError(domain: "writer", code: 1))
+            XCTAssertEqual(f.service.state, .idle)
+            f.stream.completeStart()
+            try await waitUntil { f.stream.stopContinuation != nil }
+            f.stream.completeStop()
+            XCTAssertEqual(f.stream.stopCount, 1, "Nothing may keep capturing the screen after a failure")
+            XCTAssertEqual(f.errors, ["Recording failed"])
+            XCTAssertTrue(f.saved.isEmpty)
+        }
+    }
+
+    @MainActor
     func testTerminationSavesWithoutOpeningWorkflowAndCompletesOnce() async throws {
         guard #available(macOS 15, *) else { throw XCTSkip("Requires recording support") }
         let f = try RecordingFixture()

@@ -2221,6 +2221,72 @@ final class ScreenshotWorkflowControllerTests: XCTestCase {
         }
     }
 
+    func testDrawingTooLargeToExportKeepsTheScreenshotAndTheDrawing() throws {
+        _ = NSApplication.shared
+        let farAway: CGFloat = 20_000
+
+        // From the editor: nothing is written, copied or deleted and the editor comes back with the drawing.
+        for action in [ScreenshotFinalAction.saveOnly, .copyAndSave, .copyAndDelete] {
+            let root = try TestSupport.makeTemporaryDirectory()
+            defer { TestSupport.removeIfExists(root) }
+            let fileURL = root.appendingPathComponent("shot.png")
+            let clipboardDirectory = root.appendingPathComponent("clipboard")
+            var editors: [EditorWindowController] = []
+            var errors: [String] = []
+            var finishes = 0
+            let reopened = expectation(description: "editor reopened after \(action)")
+            let workflow = try makeWorkflow(root: root, fileURL: fileURL, clipboardDirectory: clipboardDirectory,
+                                            errorPresenter: { title, _ in errors.append(title) },
+                                            presentation: .init(rename: { _ in }, note: { _ in }, editor: { editor in
+                                                editors.append(editor)
+                                                if editors.count == 2 { reopened.fulfill() }
+                                            }))
+            defer { workflow.cancel() }
+            workflow.onFinish = { finishes += 1 }
+            let original = try Data(contentsOf: fileURL)
+
+            workflow.handleNoteAction(.goToEditor(text: ""))
+            let editor = try XCTUnwrap(editors.first)
+            let canvas = try XCTUnwrap(findEditorCanvas(in: editor.window?.contentView))
+            let start = NSPoint(x: canvas.baseImageBounds.minX + 10, y: canvas.baseImageBounds.minY + 10)
+            drawStrokeOnEditorCanvas(canvas, from: start, to: NSPoint(x: start.x + farAway, y: start.y))
+            workflow.handleEditorDraftCompletion(draft: editor.currentDraft(), action: action)
+
+            wait(for: [reopened], timeout: 2.0)
+            XCTAssertEqual(try? Data(contentsOf: fileURL), original, "\(action) must leave the screenshot alone")
+            XCTAssertEqual(errors, ["Failed to save image"], "\(action)")
+            XCTAssertEqual(finishes, 0, "\(action)")
+            XCTAssertEqual(editors.last?.currentEditableState()?.items.count, 1, "\(action) must keep the drawing")
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: clipboardDirectory.path), [], "\(action)")
+        }
+
+        // From the note window, after going back to it from the editor.
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let fileURL = root.appendingPathComponent("shot.png")
+        var editors: [EditorWindowController] = []
+        var errors: [String] = []
+        var finishes = 0
+        let workflow = try makeWorkflow(root: root, fileURL: fileURL, clipboardDirectory: root.appendingPathComponent("clipboard"),
+                                        errorPresenter: { title, _ in errors.append(title) },
+                                        presentation: .init(rename: { _ in }, note: { _ in }, editor: { editors.append($0) }))
+        defer { workflow.cancel() }
+        workflow.onFinish = { finishes += 1 }
+        let original = try Data(contentsOf: fileURL)
+        workflow.handleNoteAction(.goToEditor(text: ""))
+        let editor = try XCTUnwrap(editors.first)
+        let canvas = try XCTUnwrap(findEditorCanvas(in: editor.window?.contentView))
+        let start = NSPoint(x: canvas.baseImageBounds.minX + 10, y: canvas.baseImageBounds.minY + 10)
+        drawStrokeOnEditorCanvas(canvas, from: start, to: NSPoint(x: start.x + farAway, y: start.y))
+        editor.onBackToNote?()
+        workflow.handleNoteAction(.save(text: "keep me"))
+        XCTAssertEqual(try? Data(contentsOf: fileURL), original)
+        XCTAssertEqual(errors, ["Failed to save image"])
+        XCTAssertEqual(finishes, 0)
+        workflow.handleNoteAction(.goToEditor(text: "keep me"))
+        XCTAssertEqual(editors.last?.currentEditableState()?.items.count, 1, "The drawing is still there to fix")
+    }
+
     func testConversionWarnsWhenOldFileCannotBeRemovedWhileKeepingNewFile() throws {
         let root = try TestSupport.makeTemporaryDirectory()
         defer { TestSupport.removeIfExists(root) }

@@ -1054,7 +1054,9 @@ final class EditorWindowController: NSWindowController {
             clipboardService.writeImage(payload.image)
             return
         }
-        clipboardService.writeImage(canvasView.compositeImage())
+        // Too large to copy: leave what is already on the clipboard.
+        guard let image = canvasView.exportImage() else { NSSound.beep(); return }
+        clipboardService.writeImage(image)
     }
 
     private func cutSelectionToClipboard() {

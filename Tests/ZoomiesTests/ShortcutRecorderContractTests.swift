@@ -86,6 +86,29 @@ final class ShortcutRecorderContractTests: XCTestCase {
         XCTAssertEqual(changes.count, 1)
     }
 
+    func testClosingOrLeavingTheWindowEndsRecordingSoGlobalShortcutsWorkAgain() throws {
+        _ = NSApplication.shared
+        for name in [NSWindow.willCloseNotification, NSWindow.didResignKeyNotification] {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 100), styleMask: [.titled, .closable],
+                                  backing: .buffered, defer: true)
+            window.isReleasedWhenClosed = false
+            let view = ShortcutRecorderView(frame: NSRect(x: 0, y: 0, width: 200, height: 30))
+            view.requestFocus = { _ in }
+            window.contentView?.addSubview(view)
+            var changes = 0
+            view.onChange = { _ in changes += 1 }
+            try click(view)
+            XCTAssertTrue(view.isRecordingShortcut)
+            if name == NSWindow.willCloseNotification { window.close() } else { NotificationCenter.default.post(name: name, object: window) }
+            XCTAssertFalse(view.isRecordingShortcut, name.rawValue)
+            XCTAssertEqual(changes, 0)
+            // Another window closing has nothing to do with this recorder.
+            try click(view)
+            NotificationCenter.default.post(name: name, object: NSWindow())
+            XCTAssertTrue(view.isRecordingShortcut)
+        }
+    }
+
     func testCapsLockIsStrippedFromRecordedModifiersAndBareKeyWithCapsLockIsRejected() throws {
         let view = ShortcutRecorderView(frame: NSRect(x: 0, y: 0, width: 200, height: 30))
         var rejected = 0

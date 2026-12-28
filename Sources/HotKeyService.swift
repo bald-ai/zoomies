@@ -57,6 +57,8 @@ final class HotKeyService {
 
     deinit {
         unregisterAll()
+        // The handler holds a plain pointer to this object.
+        if let eventHandlerRef { RemoveEventHandler(eventHandlerRef) }
     }
 
     /// Registers the primary shortcuts and installs their handlers.

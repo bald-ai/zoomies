@@ -397,6 +397,12 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
                                                   croppingTo: EditorImageRenderer.exportBounds(of: drawing))
     }
 
+    /// `compositeImage`, or `nil` when the drawing is too large to export.
+    func exportImage() -> NSImage? {
+        endTextEditingIfNeeded()
+        return EditorImageRenderer.exportImage(of: currentDrawing())
+    }
+
     /// Snapshot of the base image and committed items for the renderer.
     private func currentDrawing() -> EditorDrawing {
         EditorDrawing(baseImage: baseImage, baseImageOrigin: baseImageOrigin, items: items)
@@ -702,6 +708,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
 
     private func drawSelectedImageOutline(in dirtyRect: NSRect) {
         if let selectedImageIndex,
+           items.indices.contains(selectedImageIndex),
            case let .image(_, rect, _) = items[selectedImageIndex],
            itemSelectionOutlinePaintedRect(rect).intersects(dirtyRect) {
             drawImageSelectionOutline(rect)
@@ -720,7 +727,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
     }
 
     private func drawSelectedTextOutline(in dirtyRect: NSRect) {
-        if let index = selectedTextIndex, textEditor == nil {
+        if let index = selectedTextIndex, textEditor == nil, items.indices.contains(index) {
             if case let .text(textItem) = items[index] {
                 let rect = textSelectionOutlineRect(for: textItem)
                 if outlinePaintedRect(rect, lineWidth: 1).intersects(dirtyRect) {
@@ -1973,11 +1980,24 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
         return value
     }
 
-    private func deleteSelectedTextIfNeeded() -> Bool {
-        guard let index = selectedTextIndex else { return false }
-        pushUndoSnapshot()
+    /// Removes a selected item. Another selected item further down the list
+    /// moves up with it, so its selection keeps pointing at the same item.
+    private func removeSelectedItem(at index: Int) {
         items.remove(at: index)
-        selectedTextIndex = nil
+        func updated(_ selected: Int?) -> Int? {
+            guard let selected, selected != index else { return nil }
+            return selected > index ? selected - 1 : selected
+        }
+        selectedTextIndex = updated(selectedTextIndex)
+        selectedMarkerIndex = updated(selectedMarkerIndex)
+        selectedImageIndex = updated(selectedImageIndex)
+        selectedItemIndex = updated(selectedItemIndex)
+    }
+
+    private func deleteSelectedTextIfNeeded() -> Bool {
+        guard let index = selectedTextIndex, items.indices.contains(index) else { return false }
+        pushUndoSnapshot()
+        removeSelectedItem(at: index)
         updateCanvasSizeIfNeeded()
         needsDisplay = true
         return true
@@ -1986,8 +2006,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
     private func deleteSelectedMarkerIfNeeded() -> Bool {
         guard let index = selectedMarkerIndex, index < items.count else { return false }
         pushUndoSnapshot()
-        items.remove(at: index)
-        selectedMarkerIndex = nil
+        removeSelectedItem(at: index)
         draggingMarkerIndex = nil
         didPushUndoForMarkerDrag = false
         updateCanvasSizeIfNeeded()
@@ -1997,11 +2016,10 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
     }
 
     private func deleteSelectedImageIfNeeded() -> Bool {
-        guard let index = selectedImageIndex else { return false }
+        guard let index = selectedImageIndex, items.indices.contains(index) else { return false }
         guard case .image = items[index] else { return false }
         pushUndoSnapshot()
-        items.remove(at: index)
-        selectedImageIndex = nil
+        removeSelectedItem(at: index)
         draggingImageIndex = nil
         didPushUndoForImageDrag = false
         updateCanvasSizeIfNeeded()
@@ -2012,8 +2030,7 @@ final class EditorCanvasView: NSView, NSTextViewDelegate {
     private func deleteSelectedItemIfNeeded() -> Bool {
         guard let index = selectedItemIndex, index < items.count else { return false }
         pushUndoSnapshot()
-        items.remove(at: index)
-        selectedItemIndex = nil
+        removeSelectedItem(at: index)
         updateCanvasSizeIfNeeded()
         invalidateMarkerCursorPreview()
         needsDisplay = true

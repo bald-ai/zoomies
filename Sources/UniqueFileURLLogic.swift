@@ -55,13 +55,14 @@ enum UniqueFileURLLogic {
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
 
         let tempURL = directory.appendingPathComponent(".zoomies-tmp-\(UUID().uuidString)")
-        try data.write(to: tempURL, options: .withoutOverwriting)
         var tempRemoved = false
+        // Set up before writing, so a full disk leaves no hidden partial file.
         defer {
             if !tempRemoved {
                 try? fileManager.removeItem(at: tempURL)
             }
         }
+        try data.write(to: tempURL, options: .withoutOverwriting)
 
         let resolvedRenameExcl = renameExclusive ?? { source, dest in
             Darwin.renamex_np(source, dest, UInt32(RENAME_EXCL)) == 0 ? 0 : errno

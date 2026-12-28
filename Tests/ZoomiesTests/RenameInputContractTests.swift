@@ -68,4 +68,19 @@ final class RenameInputContractTests: XCTestCase {
         XCTAssertFalse(input.control(input, textView: text, doCommandBy: #selector(NSResponder.moveLeft(_:))))
         XCTAssertEqual(labels.count, 4)
     }
+
+    func testFieldEditorCommandsWorkWhenTheCurrentEventIsNotAKeyPress() throws {
+        let app = NSApplication.shared
+        let event = try XCTUnwrap(NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0,
+                                                     windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0))
+        app.postEvent(event, atStart: true)
+        _ = app.nextEvent(matching: .applicationDefined, until: .distantPast, inMode: .default, dequeue: true)
+        XCTAssertEqual(app.currentEvent?.type, .applicationDefined)
+
+        let input = CommandAwareTextField()
+        var received: [KeyCommand] = []
+        input.keyCommandHandler = { received.append($0) }
+        XCTAssertTrue(input.control(input, textView: NSTextView(), doCommandBy: #selector(NSResponder.insertNewline(_:))))
+        XCTAssertEqual(received, [.enter])
+    }
 }

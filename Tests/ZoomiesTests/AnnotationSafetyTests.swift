@@ -86,6 +86,17 @@ final class AnnotationSafetyTests: XCTestCase {
         }
     }
 
+    func testTextSizeEstimateFollowsItsLines() throws {
+        func text(columns: Int, lines: Int) -> EditorCanvasState.Item {
+            let line = String(repeating: "w", count: columns)
+            return .text(.init(text: Array(repeating: line, count: lines).joined(separator: "\n"),
+                               origin: point, color: color, fontSize: 80))
+        }
+        try assertSafety([text(columns: 40, lines: 10)], safe: true)
+        try assertSafety([text(columns: 400, lines: 1)], safe: false)
+        try assertSafety([text(columns: 1, lines: 200)], safe: false)
+    }
+
     func testEmbeddedImageAndCountLimitsAreAppliedBeforeRestoration() throws {
         var limits = ImageSafetyLimits.runtime
         limits.maxPenPointCount = 1

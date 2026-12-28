@@ -27,6 +27,24 @@ final class ShortcutRecorderView: NSControl {
 
     private var layoutObservation: KeyboardLayoutObservation?
 
+    /// Global shortcuts are ignored while recording, so recording must end
+    /// when its window closes or another window or app takes the keyboard.
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        for name in [NSWindow.willCloseNotification, NSWindow.didResignKeyNotification] {
+            if let window { NotificationCenter.default.removeObserver(self, name: name, object: window) }
+            if let newWindow {
+                NotificationCenter.default.addObserver(self, selector: #selector(windowStoppedTakingKeys(_:)), name: name, object: newWindow)
+            }
+        }
+    }
+
+    @objc private func windowStoppedTakingKeys(_ notification: Notification) {
+        guard isRecording else { return }
+        isRecording = false
+        needsDisplay = true
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         layoutObservation = window == nil ? nil : KeyboardLayoutObservation { [weak self] in

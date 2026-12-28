@@ -58,7 +58,8 @@ final class CommandAwareTextField: NSTextField, NSTextFieldDelegate {
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        if let event = NSApp.currentEvent,
+        // Asking any other kind of event for its key code raises an exception.
+        if let event = NSApp.currentEvent, event.type == .keyDown,
            let command = interpretKeyCommand(from: event) {
             keyCommandHandler?(command)
             return true

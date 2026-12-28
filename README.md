@@ -100,7 +100,6 @@ the relevant shortcut code and build a new `.app` for you.
 | Edit | `Cmd+Enter` | Copy + save |
 | Edit | `Esc` | Cancel |
 | Note | see [Notes](#notes) | |
-| Settings | `Cmd+1`–`Cmd+4` | Screenshots / Videos / Notes / Colors tab |
 | Settings | `Cmd+W` or `Esc` | Close |
 | Settings | `Space` or `Enter` on a focused shortcut | Record a new shortcut |
 
@@ -126,9 +125,9 @@ New text scales with image width. Numbered markers also account for image height
 
 Press `Option+Shift+1` for a new note. Notes use the same tab-swapping screens as screenshots, starting on the note window:
 
-- **Note window**: type the note. `Enter` saves, `Shift+Enter` adds a line, `Command+Enter` saves and copies, `Esc` closes. `Tab` opens the note editor; `Shift+Tab` goes to Rename.
+- **Note window**: type the note. `Enter` saves, `Shift+Enter` adds a line, `Command+Enter` saves and copies, `Esc` closes. `Shift+Tab` goes to Rename; `Tab` opens the note editor when it is turned on.
 - **Rename**: name the file. `Enter` saves; `Tab` goes back to the note window.
-- **Note editor**: your note text fills a dark page and you draw over it. `Cmd+T` types on the page and `Cmd+D` draws; it opens for drawing. `Shift+Tab` goes back to the note window.
+- **Note editor** (off by default; turn on **Settings → Experimental → Drawing editor in notes**): your note text fills a dark page and you draw over it. `Cmd+T` types on the page and `Cmd+D` draws; it opens for drawing. `Shift+Tab` goes back to the note window.
 
 A note saves as `Note <date> at <time>.png` on the Desktop: the page (text and drawing) cropped with a margin, with the marker lines burned in below it like a screenshot note. The editable note is stored inside the PNG, so selecting it in Finder and pressing `Option+Shift+2` reopens it on its note window; saving replaces the file. An untouched note leaves no file, and `Esc` asks before discarding unsaved text or drawing (turn that off with the close confirmation in Settings).
 
@@ -238,8 +237,8 @@ it does not make the app notarized for distribution.
 
 ## Editor colors
 
-Press **Q** or click the color swatch to cycle to the next color (Q in the note editor too). In **Settings → Colors**, choose 1–6 active colors from 15 options and use the up/down arrows to set their order. The last color wraps back to the first. Changes also apply to an already-open editor.
+Press **Q** or click the color swatch to cycle to the next color (Q in the note editor too). In **Settings → Colors**, choose 1–6 active colors from 15 options and drag them to set their order. The last color wraps back to the first. Changes also apply to an already-open editor.
 
-Screenshot notes keep their 1,000-character limit. Input that would exceed the limit is rejected with a visible limit message, so an oversized paste does not silently lose its ending.
+Screenshot notes have a 1,500-character limit. Input that would exceed the limit is rejected with a visible limit message, so an oversized paste does not silently lose its ending.
 
 After placing or selecting editor text, click outside it to return to the pen. Typed text is kept; empty text boxes are discarded. The dismissing click does not draw a stroke.

@@ -193,7 +193,12 @@ final class ScreenRecordingService: NSObject {
             session.startCaptureCompleted = true
             Self.logger.notice("Stream startup completed; state=\(String(describing: self.state), privacy: .public)")
 
-            guard !self.isStale(sessionID: id) else { return }
+            guard !self.isStale(sessionID: id) else {
+                // The writer failed while the stream was still starting. A
+                // session that was finalized has already stopped its stream.
+                if !session.finalizationStarted { try? await session.stream.stopCapture() }
+                return
+            }
             if self.pendingStop || self.state == .stopping {
                 await self.finalizeSession(sessionID: id, publish: true)
                 return
@@ -390,6 +395,10 @@ final class ScreenRecordingService: NSObject {
         if #available(macOS 15, *) {
             if let session, session.id == id {
                 try? FileManager.default.removeItem(at: session.tempURL)
+                // A stream that is still starting is stopped by runStartup.
+                if session.startCaptureCompleted {
+                    Task { try? await session.stream.stopCapture() }
+                }
             }
             if session?.id == id {
                 sessionBox = nil

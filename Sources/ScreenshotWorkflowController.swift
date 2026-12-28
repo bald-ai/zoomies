@@ -571,9 +571,13 @@ final class ScreenshotWorkflowController {
             composite = nil
             stateSnapshot = nil
         } else {
-            composite = draft.map {
-                EditorImageRenderer.compositeImage(of: $0.drawing,
-                                                   croppingTo: EditorImageRenderer.exportBounds(of: $0.drawing))
+            composite = draft.flatMap { EditorImageRenderer.exportImage(of: $0.drawing) }
+            guard draft == nil || composite != nil else {
+                presentDrawingTooLargeError()
+                editorController?.dismissWithoutCompletion()
+                isFinalActionInProgress = false
+                reopenEditorIfNeeded(afterFailure: reopenOnFailure)
+                return
             }
             stateSnapshot = draft?.makeStateSnapshot()
         }
@@ -1066,7 +1070,13 @@ final class ScreenshotWorkflowController {
     /// deleting anything at `fileURL`.
     private func finishUnpersistedCopyAndDelete(note: String?) {
         let imageToCopy: NSImage?
-        if let pending = takePendingEditorImage() {
+        let edited: PendingEditorImage?
+        do { edited = try takePendingEditorImage() } catch {
+            presentDrawingTooLargeError()
+            isFinalActionInProgress = false
+            return
+        }
+        if let pending = edited {
             guard let output = prepareOutput(image: pending.image,
                                              editorState: pending.editorState,
                                              editorStateSnapshot: pending.editorStateSnapshot,
@@ -1135,7 +1145,13 @@ final class ScreenshotWorkflowController {
             }
         }
 
-        if let pending = takePendingEditorImage() {
+        let edited: PendingEditorImage?
+        do { edited = try takePendingEditorImage() } catch {
+            presentDrawingTooLargeError()
+            fail()
+            return
+        }
+        if let pending = edited {
             guard let output = prepareOutput(image: pending.image,
                                              editorState: pending.editorState,
                                              editorStateSnapshot: pending.editorStateSnapshot,
@@ -1230,19 +1246,23 @@ final class ScreenshotWorkflowController {
         finishAfterPersist(nil, nil, nil)
     }
 
-    private func takePendingEditorImage() -> (image: NSImage, editorState: EditorCanvasState?, editorStateSnapshot: EditorStateSnapshot?)? {
+    private typealias PendingEditorImage = (image: NSImage, editorState: EditorCanvasState?, editorStateSnapshot: EditorStateSnapshot?)
+
+    private struct DrawingTooLargeError: Error {}
+
+    /// Throws when the drawing is too large to export; it stays pending, so
+    /// the editor still opens with it.
+    private func takePendingEditorImage() throws -> PendingEditorImage? {
         if let editor = editorController {
             let draft = editor.currentDraft()
             pendingEditorDraft = draft
             editor.dismissWithoutCompletion()
             editorController = nil
-            let image = EditorImageRenderer.compositeImage(of: draft.drawing,
-                                                           croppingTo: EditorImageRenderer.exportBounds(of: draft.drawing))
+            guard let image = EditorImageRenderer.exportImage(of: draft.drawing) else { throw DrawingTooLargeError() }
             return (image, nil, draft.makeStateSnapshot())
         }
         if let draft = pendingEditorDraft {
-            let image = EditorImageRenderer.compositeImage(of: draft.drawing,
-                                                           croppingTo: EditorImageRenderer.exportBounds(of: draft.drawing))
+            guard let image = EditorImageRenderer.exportImage(of: draft.drawing) else { throw DrawingTooLargeError() }
             return (image, nil, draft.makeStateSnapshot())
         }
         if let image = pendingEditedImage {
@@ -1288,16 +1308,17 @@ final class ScreenshotWorkflowController {
             ?? retainedCleanOriginalPNG.flatMap { ImageSafety.loadImageIfSafe($0, limits: safetyLimits) }
             ?? freshCaptureImage
             ?? NSImage(contentsOf: fileURL)
-        guard let base else {
+        guard let base, let annotated = annotatedBaseImage(from: base) else {
             presentError(title: "Failed to apply note", message: "Could not read the screenshot image.")
             return nil
         }
-        return annotatedBaseImage(from: base)
+        return annotated
     }
 
     /// Rebuilds the visible annotated image for a note-only save on a reopened
-    /// file. Returns the base unchanged when there is no carried editor state.
-    private func annotatedBaseImage(from base: NSImage) -> NSImage {
+    /// file. Returns the base unchanged when there is no carried editor state,
+    /// or `nil` when the annotated image cannot be drawn.
+    private func annotatedBaseImage(from base: NSImage) -> NSImage? {
         guard let state = initialEditorState,
               state.isSafeToRestore(),
               !state.items.isEmpty else {
@@ -1306,8 +1327,7 @@ final class ScreenshotWorkflowController {
         // Mirror EditorWindowController: redraw the carried annotations over
         // the state's own clean base exactly once.
         let drawing = EditorDrawing(restoring: state, fallbackBaseImage: base)
-        return EditorImageRenderer.compositeImage(of: drawing,
-                                                  croppingTo: EditorImageRenderer.exportBounds(of: drawing))
+        return EditorImageRenderer.exportImage(of: drawing)
     }
 
     private func performFinalActionEffectsOffMain(_ action: ScreenshotFinalAction,
@@ -1568,6 +1588,11 @@ final class ScreenshotWorkflowController {
 
     private func presentError(title: String, message: String) {
         errorPresenter(title, message)
+    }
+
+    private func presentDrawingTooLargeError() {
+        presentError(title: "Failed to save image",
+                     message: "Something you drew is too far from the screenshot to fit in one picture. Your screenshot was not changed. In the editor, press S and click the far-away part, then drag it closer or press Delete.")
     }
 
     /// When a confirmation is shown, Escape confirms and R returns to the workflow.

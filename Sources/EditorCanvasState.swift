@@ -339,8 +339,10 @@ private extension EditorCanvasState.Item {
     }
 
     private func estimatedTextBounds(_ text: EditorCanvasState.Text) -> NSRect? {
-        let width = CGFloat(text.text.count) * text.fontSize
-        let height = text.fontSize * 1.5
+        // Text never wraps, so its longest line sets the width.
+        let lines = text.text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        let width = CGFloat(lines.map(\.count).max() ?? 0) * text.fontSize
+        let height = CGFloat(lines.count) * text.fontSize * 1.5
         guard width.isFinite, height.isFinite else { return nil }
         return NSRect(x: text.origin.x, y: text.origin.y, width: max(width, 1), height: max(height, 1))
     }

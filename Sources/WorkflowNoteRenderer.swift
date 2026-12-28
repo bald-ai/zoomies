@@ -49,41 +49,40 @@ enum WorkflowNoteRenderer {
             return nil
         }
         rep.size = outputSize
+        guard let context = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
 
         let result = NSImage(size: outputSize)
         result.addRepresentation(rep)
 
         NSGraphicsContext.saveGraphicsState()
-        if let context = NSGraphicsContext(bitmapImageRep: rep) {
-            NSGraphicsContext.current = context
-            context.imageInterpolation = .high
+        NSGraphicsContext.current = context
+        context.imageInterpolation = .high
 
-            if effectiveWidth > baseWidth {
-                noteBackgroundColor.setFill()
-                NSRect(origin: .zero, size: outputSize).fill()
-            }
-
-            let imageX = (effectiveWidth - baseWidth) / 2
-            let baseImage = NSImage(cgImage: cgImage, size: NSSize(width: baseWidth, height: baseHeight))
-            baseImage.draw(in: NSRect(x: imageX, y: noteHeight, width: baseWidth, height: baseHeight),
-                           from: .zero,
-                           operation: .sourceOver,
-                           fraction: 1.0)
-
-            let noteRect = NSRect(x: 0, y: 0, width: effectiveWidth, height: noteHeight)
+        if effectiveWidth > baseWidth {
             noteBackgroundColor.setFill()
-            noteRect.fill()
+            NSRect(origin: .zero, size: outputSize).fill()
+        }
 
-            for (index, line) in lines.enumerated() {
-                let topY = noteHeight - padding - CGFloat(index) * lineHeight
-                let lineRect = NSRect(x: padding,
-                                      y: topY - lineHeight,
-                                      width: availableTextWidth,
-                                      height: lineHeight)
-                (line as NSString).draw(with: lineRect,
-                                        options: [.usesLineFragmentOrigin, .usesFontLeading],
-                                        attributes: attributes)
-            }
+        let imageX = (effectiveWidth - baseWidth) / 2
+        let baseImage = NSImage(cgImage: cgImage, size: NSSize(width: baseWidth, height: baseHeight))
+        baseImage.draw(in: NSRect(x: imageX, y: noteHeight, width: baseWidth, height: baseHeight),
+                       from: .zero,
+                       operation: .sourceOver,
+                       fraction: 1.0)
+
+        let noteRect = NSRect(x: 0, y: 0, width: effectiveWidth, height: noteHeight)
+        noteBackgroundColor.setFill()
+        noteRect.fill()
+
+        for (index, line) in lines.enumerated() {
+            let topY = noteHeight - padding - CGFloat(index) * lineHeight
+            let lineRect = NSRect(x: padding,
+                                  y: topY - lineHeight,
+                                  width: availableTextWidth,
+                                  height: lineHeight)
+            (line as NSString).draw(with: lineRect,
+                                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                                    attributes: attributes)
         }
         NSGraphicsContext.restoreGraphicsState()
 

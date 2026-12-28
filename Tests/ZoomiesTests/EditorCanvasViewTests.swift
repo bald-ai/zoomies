@@ -208,6 +208,36 @@ final class EditorCanvasViewTests: XCTestCase {
         XCTAssertEqual(canvas.editableState()?.items.count, 0)
     }
 
+    func testDeletingAPastedImageKeepsTheLaterTextSelectionOnItsText() throws {
+        let canvas = EditorCanvasView(image: TestSupport.solidImage(width: 600, height: 400))
+        canvas.setTool(.selection)
+        let origin = canvas.baseImageBounds.origin
+        let corner = NSPoint(x: origin.x + 20, y: origin.y + 20), end = NSPoint(x: origin.x + 80, y: origin.y + 80)
+        canvas.mouseDown(with: try mouseEvent(type: .leftMouseDown, canvas: canvas, location: corner))
+        canvas.mouseDragged(with: try mouseEvent(type: .leftMouseDragged, canvas: canvas, location: end))
+        canvas.mouseUp(with: try mouseEvent(type: .leftMouseUp, canvas: canvas, location: end))
+        XCTAssertNotNil(canvas.selectedRegionPayload())
+
+        // Paste with the text tool, then type a text: the image and the text are both selected.
+        canvas.setTool(.text)
+        XCTAssertTrue(canvas.pasteCopiedSelection())
+        canvas.mouseDown(with: try mouseEvent(type: .leftMouseDown, canvas: canvas,
+                                              location: NSPoint(x: origin.x + 400, y: origin.y + 300)))
+        try XCTUnwrap(canvas.subviews.compactMap { $0 as? NSTextView }.first).string = "Later"
+        canvas.textDidEndEditing(Notification(name: NSText.didEndEditingNotification))
+        XCTAssertEqual(canvas.editableState()?.items.count, 2)
+
+        // Deleting the image moves the text one place down the list; drawing used to crash here.
+        canvas.keyDown(with: try keyEvent(keyCode: 51))
+        let rep = try XCTUnwrap(canvas.bitmapImageRepForCachingDisplay(in: canvas.bounds))
+        canvas.cacheDisplay(in: canvas.bounds, to: rep)
+        let left = try XCTUnwrap(canvas.editableState()).items
+        guard left.count == 1, case .text(let text) = left[0] else { return XCTFail("Expected only the text, got \(left.count) items") }
+        XCTAssertEqual(text.text, "Later")
+        canvas.keyDown(with: try keyEvent(keyCode: 51))
+        XCTAssertEqual(canvas.editableState()?.items.count, 0, "The text stays selected, so Delete removes it next")
+    }
+
     func testTextToolDoubleClickOpensExistingTextForEditing() throws {
         let basePNG = try TestSupport.solidImagePNGData(width: 100, height: 80)
         let state = EditorCanvasState(baseImagePNG: basePNG, items: [

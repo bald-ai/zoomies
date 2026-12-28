@@ -53,6 +53,8 @@ final class BackupService {
     func createBackup(forOriginalURL url: URL) -> Bool {
         let backupURL = backupURL(forOriginalURL: url)
         do {
+            // The caches folder can be cleared while Zoomies is running.
+            try fileManager.createDirectory(at: backupsDirectory, withIntermediateDirectories: true)
             // Best-effort replacement to avoid fileExists/remove TOCTOU windows.
             try? fileManager.removeItem(at: backupURL)
             try fileManager.copyItem(at: url, to: backupURL)

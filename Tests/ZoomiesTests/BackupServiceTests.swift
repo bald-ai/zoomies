@@ -82,6 +82,20 @@ final class BackupServiceTests: XCTestCase {
         XCTAssertFalse(service.createBackup(forOriginalURL: missing))
     }
 
+    func testCreateBackupWorksAfterTheCacheFolderWasCleared() throws {
+        let root = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.removeIfExists(root) }
+        let backups = root.appendingPathComponent("caches/backups", isDirectory: true)
+        let service = BackupService(fileManager: .default, backupsDirectory: backups)
+        let original = root.appendingPathComponent("shot.png")
+        try Data("original".utf8).write(to: original)
+
+        // Cache cleaners remove the folder while Zoomies keeps running.
+        try FileManager.default.removeItem(at: backups.deletingLastPathComponent())
+        XCTAssertTrue(service.createBackup(forOriginalURL: original))
+        XCTAssertEqual(try Data(contentsOf: service.backupURL(forOriginalURL: original)), Data("original".utf8))
+    }
+
     func testPurgeAllBackupsClearsDirectory() throws {
         let root = try TestSupport.makeTemporaryDirectory()
         defer { TestSupport.removeIfExists(root) }
